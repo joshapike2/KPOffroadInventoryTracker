@@ -122,6 +122,20 @@ def test_product_setting_overrides_brand(app, client):
     assert follows.stocked is False
 
 
+def test_database_url_forms(monkeypatch):
+    from app import _database_url
+
+    base = "postgresql://user:pw@ep-x.neon.tech/neondb?sslmode=require"
+    want = "postgresql+psycopg://user:pw@ep-x.neon.tech/neondb?sslmode=require"
+    for raw in [base, " " + base + " ", f"'{base}'", f"psql '{base}'", base.replace("postgresql", "postgres", 1)]:
+        monkeypatch.setenv("DATABASE_URL", raw)
+        assert _database_url() == want, raw
+    monkeypatch.setenv("DATABASE_URL", "https://console.neon.tech/app/projects/x")
+    with pytest.raises(RuntimeError) as err:
+        _database_url()
+    assert "starts with 'https'" in str(err.value) and "console.neon.tech" not in str(err.value)
+
+
 def test_old_database_gets_new_column(tmp_path):
     import sqlite3
 

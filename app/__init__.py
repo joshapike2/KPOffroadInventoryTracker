@@ -9,15 +9,28 @@ from .models import Setting, db
 
 
 def _database_url():
-    url = os.environ.get("DATABASE_URL")
+    url = (os.environ.get("DATABASE_URL") or "").strip()
     if not url:
         os.makedirs("instance", exist_ok=True)
         return "sqlite:///" + os.path.abspath("instance/inventory.db")
+    # Tolerate the forms Neon's console offers for copying: psql 'postgresql://...'
+    # and quoted strings.
+    if url.startswith("psql "):
+        url = url[5:].strip()
+    url = url.strip("'\"")
+    scheme = url.split("://", 1)[0].lower() if "://" in url else ""
     # Hosts hand out postgres:// URLs; SQLAlchemy needs the driver named.
-    for prefix in ("postgres://", "postgresql://"):
-        if url.startswith(prefix):
-            return "postgresql+psycopg://" + url[len(prefix):]
-    return url
+    if scheme in ("postgres", "postgresql"):
+        return "postgresql+psycopg://" + url.split("://", 1)[1]
+    if scheme.startswith(("postgresql+", "sqlite")):
+        return url
+    # Never echo the value: it may contain a password.
+    raise RuntimeError(
+        f"DATABASE_URL must be a Postgres connection string starting with postgresql://, "
+        f"but it starts with '{scheme or url[:12]}'. In Neon, open the project's Connect "
+        "dialog and copy the connection string (postgresql://...@...neon.tech/neondb?sslmode=require), "
+        "not a web or API address."
+    )
 
 
 def _upgrade_schema():
