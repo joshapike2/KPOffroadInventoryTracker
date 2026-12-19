@@ -1,0 +1,159 @@
+{% extends "base.html" %}
+{% from "_macros.html" import moves_table %}
+{% block title %}{{ item.name }}{% endblock %}
+{% block content %}
+<div class="head">
+  <div>
+    <h1 style="margin-bottom:4px">{{ item.name }}</h1>
+    <div class="small muted">
+      {{ item.kind|capitalize }}{% if item.sku %} · SKU {{ item.sku }}{% endif %}{% if item.brand %} · {{ item.brand.name }}{% endif %}{% if item.location %} · Bin {{ item.location }}{% endif %}
+      {% if item.made_to_order %}<span class="pill">made to order</span>{% endif %}
+      {% if item.shopify_variant_id %}<span class="pill on">linked to Shopify</span>{% endif %}
+      {% if item.archived %}<span class="pill">archived</span>{% elif not item.tracked %}<span class="pill low">drop-shipped, not tracked</span>{% endif %}
+    </div>
+  </div>
+  <div class="actions">
+    <a class="btn" href="{{ url_for('views.item_edit', item_id=item.id) }}">Edit</a>
+    <form class="inline" method="post" action="{{ url_for('views.item_archive', item_id=item.id) }}"><button>{{ 'Restore' if item.archived else 'Archive' }}</button></form>
+  </div>
+</div>
+
+{% if item.stock_source %}
+<div class="flash ok">Shares stock with <a href="{{ url_for('views.item_detail', item_id=item.stock_source_id) }}"><b>{{ item.stock_source.name }}</b></a>. Changes here change the shared count, and its reorder point applies.
+  <form class="inline" method="post" action="{{ url_for('views.item_unlink', item_id=item.id) }}"><button class="link small">Unlink</button></form></div>
+{% elif item.sharers %}
+<div class="flash ok">This count is shared with:
+  {% for s in item.sharers %}<a href="{{ url_for('views.item_detail', item_id=s.id) }}">{{ s.name }}</a>
+  <form class="inline" method="post" action="{{ url_for('views.item_unlink', item_id=s.id) }}"><input type="hidden" name="back" value="{{ url_for('views.item_detail', item_id=item.id) }}"><button class="link small" title="Give {{ s.name }} its own count">unlink</button></form>{{ ' · ' if not loop.last }}{% endfor %}
+</div>
+{% endif %}
+
+<div class="grid">
+  <section class="panel">
+    <h2>Stock{% if item.stock_source or item.sharers %} <span class="pill on">shared</span>{% endif %}</h2>
+    {% if item.parts_based %}
+    <div class="big-count {{ 'neg-t' if item.available <= 0 }}">{{ item.available }}</div>
+    <p class="small muted">available, worked out from parts on hand{% if item.reorder_point %} · alert at {{ item.reorder_point }}{% if item.low %} · <b style="color:var(--warn)">running low</b>{% endif %}{% endif %}</p>
+    {% if item.limiting_parts %}
+    <p class="small">Limited by:
+      {% for line in item.limiting_parts %}<a href="{{ url_for('views.item_detail', item_id=line.component_id) }}">{{ line.component.name }}</a>
+        <span class="muted">({{ line.component.on_hand }} on hand, {{ line.quantity }} each)</span>{{ ', ' if not loop.last }}{% endfor %}</p>
+    {% endif %}
+    <p class="small muted">This product is made to order: selling it uses up its parts, so restock the parts rather than the product. Parts shared with other products are a common pool, and every product that uses them updates when they change.</p>
+    {% else %}
+    <div class="big-count {{ 'neg-t' if item.on_hand < 0 }}">{{ item.on_hand }}</div>
+    <p class="small muted">on hand{% if item.reorder_point %} · reorder at {{ item.reorder_point }}{% if item.low %} · <b style="color:var(--warn)">time to reorder</b>{% endif %}{% endif %}
+      {% if item.buildable is not none %} · parts on hand for {{ item.buildable }} more{% endif %}
+      {% if item.unit_cost is not none %} · {{ item.unit_cost|money }} each{% endif %}</p>
+    <form method="post" action="{{ url_for('views.item_stock', item_id=item.id) }}" class="row">
+      <div><label>Action</label>
+        <select name="action">
+          <option value="receive">Receive (add)</option>
+          {% if item.components %}<option value="build">Build (uses parts)</option>{% endif %}
+          <option value="remove">Remove (damaged, used…)</option>
+          <option value="count">Set count to</option>
+        </select></div>
+      <div><label>Qty</label><input name="qty" type="number" min="0" style="width:90px" required></div>
+      <div style="flex:1 1 160px"><label>Note</label><input name="note" placeholder="Optional" style="width:100%"></div>
+      <div><button class="primary">Apply</button></div>
+    </form>
+    {% endif %}
+  </section>
+
+  {% if item.kind == 'product' %}
+  <section class="panel">
+    <h2>Parts list</h2>
+    <p class="small muted">{% if item.made_to_order %}When this sells, these parts are used up.{% else %}When you build this, these parts are used up. Sales take from finished stock.{% endif %}</p>
+    <div class="table-wrap"><table>
+      <tr><th>Part</th><th class="num">Qty each</th><th class="num">On hand</th><th></th></tr>
+      {% for line in item.components %}
+      <tr>
+        <td><a href="{{ url_for('views.item_detail', item_id=line.component_id) }}">{{ line.component.name }}</a></td>
+        <td class="num">{{ line.quantity }}</td>
+        <td class="num">{{ line.component.on_hand }}</td>
+        <td class="num"><form class="inline" method="post" action="{{ url_for('views.bom_delete', item_id=item.id, line_id=line.id) }}"><button class="link danger small">Remove</button></form></td>
+      </tr>
+      {% else %}
+      <tr><td colspan="4" class="muted">No parts yet.</td></tr>
+      {% endfor %}
+    </table></div>
+    {% if candidates %}
+    <form method="post" action="{{ url_for('views.bom_add', item_id=item.id) }}" class="row" style="margin-top:10px">
+      <div style="flex:1 1 200px"><label>Add part</label>
+        <select name="component_id" style="width:100%">
+          {% for c in candidates %}<option value="{{ c.id }}">{{ c.name }}{% if c.sku %} ({{ c.sku }}){% endif %}{% if c.kind == 'product' %} [product]{% endif %}</option>{% endfor %}
+        </select></div>
+      <div><label>Qty each</label><input name="quantity" type="number" min="1" value="1" style="width:80px"></div>
+      <div><button>Add</button></div>
+    </form>
+    {% else %}
+    <p class="small muted">Create some parts first (Items → New part).</p>
+    {% endif %}
+  </section>
+  {% endif %}
+
+  {% if item.kind == 'product' %}
+  <section class="panel" id="options">
+    <h2>Option parts</h2>
+    <p class="small muted">For options set up in Infinite Options. When this sells with a chosen option, these parts are used up too. Use <code>*</code> as the choice to match any value.</p>
+    <div class="table-wrap"><table>
+      <tr><th>When option</th><th>is</th><th>Use</th><th class="num">Qty each</th><th></th></tr>
+      {% for r in item.option_rules %}
+      <tr>
+        <td class="small">{{ r.option_name }}</td>
+        <td>{{ 'any value' if r.option_value == '*' else r.option_value }}</td>
+        <td><a href="{{ url_for('views.item_detail', item_id=r.component_id) }}">{{ r.component.name }}</a> <span class="muted small">({{ r.component.on_hand }} on hand)</span></td>
+        <td class="num">{{ r.quantity }}</td>
+        <td class="num"><form class="inline" method="post" action="{{ url_for('views.option_rule_delete', item_id=item.id, rule_id=r.id) }}"><button class="link danger small">Remove</button></form></td>
+      </tr>
+      {% else %}
+      <tr><td colspan="5" class="muted">No option parts yet.</td></tr>
+      {% endfor %}
+    </table></div>
+    {% if all_parts %}
+    <form method="post" action="{{ url_for('views.option_rule_add', item_id=item.id) }}" class="row" style="margin-top:10px">
+      <div style="flex:1 1 140px"><label>Option name</label><input name="option_name" list="opt-names" required style="width:100%" placeholder="e.g. Vehicle"></div>
+      <div style="flex:1 1 140px"><label>Choice</label><input name="option_value" list="opt-values" required style="width:100%" placeholder="e.g. 5th Gen 4Runner"></div>
+      <div style="flex:1 1 200px"><label>Uses part</label>
+        <select name="component_id" style="width:100%">
+          {% for c in all_parts %}<option value="{{ c.id }}">{{ c.name }}{% if c.sku %} ({{ c.sku }}){% endif %}</option>{% endfor %}
+        </select></div>
+      <div><label>Qty each</label><input name="quantity" type="number" min="1" value="1" style="width:80px"></div>
+      <div><button>Add</button></div>
+      <datalist id="opt-names">{% for n in seen_names %}<option value="{{ n }}">{% endfor %}</datalist>
+      <datalist id="opt-values">{% for v in seen_values %}<option value="{{ v }}">{% endfor %}</datalist>
+    </form>
+    {% endif %}
+    {% if option_totals %}
+    <details style="margin-top:12px"><summary>Options customers chose (last 12 months)</summary>
+      <div class="table-wrap"><table>
+        <tr><th>Option</th><th>Choice</th><th class="num">Units</th></tr>
+        {% for _p, n, v, u, _o in option_totals %}<tr><td class="small">{{ n }}</td><td>{{ v }}</td><td class="num">{{ u }}</td></tr>{% endfor %}
+      </table></div>
+    </details>
+    {% else %}
+    <p class="small muted" style="margin-top:10px">Once orders with options come in, the names and choices will be suggested as you type.</p>
+    {% endif %}
+  </section>
+  {% endif %}
+
+  {% if used_in %}
+  <section class="panel">
+    <h2>Used in</h2>
+    <ul>{% for line in used_in %}<li><a href="{{ url_for('views.item_detail', item_id=line.product_id) }}">{{ line.product.name }}</a> <span class="muted">× {{ line.quantity }}</span></li>{% endfor %}</ul>
+  </section>
+  {% endif %}
+</div>
+
+{% if item.notes or item.supplier %}
+<section class="panel">
+  {% if item.supplier %}<p><b>Supplier:</b> {{ item.supplier }}</p>{% endif %}
+  {% if item.notes %}<p style="white-space:pre-wrap">{{ item.notes }}</p>{% endif %}
+</section>
+{% endif %}
+
+<section class="panel">
+  <h2>History</h2>
+  {{ moves_table(history, show_item=false) }}
+</section>
+{% endblock %}

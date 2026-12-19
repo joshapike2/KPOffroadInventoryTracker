@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block title %}Log in{% endblock %}
+{% block content %}
+<div class="panel login">
+  <h1>Shop Inventory</h1>
+  <form method="post">
+    <label for="pw">Password</label>
+    <input id="pw" type="password" name="password" autofocus required>
+    <div class="actions"><button class="primary">Log in</button></div>
+  </form>
+</div>
+{% endblock %}

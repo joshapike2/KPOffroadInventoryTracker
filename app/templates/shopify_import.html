@@ -1,0 +1,51 @@
+{% extends "base.html" %}
+{% block title %}Import from Shopify{% endblock %}
+{% block content %}
+<h1>Import from Shopify</h1>
+<p class="muted">Tick each product you keep in stock. Leave drop-shipped products unticked: their orders will be ignored. Use a vendor's checkbox to tick or untick all of its products at once. Starting counts come from Shopify's current inventory.</p>
+<form method="post" action="{{ url_for('views.shopify_import_apply') }}">
+  {% for vendor, variants in vendors %}
+  {% set brand = known.get(vendor) %}
+  {% set ticked = variants|selectattr('checked')|list|length %}
+  <section class="panel vendor">
+    <label style="display:flex; gap:10px; align-items:center; color:inherit; font-size:1rem">
+      <input type="checkbox" class="vendor-toggle" {{ 'checked' if ticked == variants|length }}>
+      <b>{{ vendor }}</b>
+      <span class="muted small"><span class="vendor-count">{{ ticked }}</span> of {{ variants|length }} stocked{% if brand %} · brand default: {{ 'stocked' if brand.stocked else 'drop-ship' }}{% endif %}</span>
+    </label>
+    <details style="margin-top:8px" {{ 'open' if 0 < ticked < variants|length }}><summary>Choose products</summary>
+      <div class="table-wrap"><table>
+        <tr><th style="width:1%">Stock</th><th>Product</th><th>SKU</th><th class="num">Shopify qty</th><th></th></tr>
+        {% for v in variants %}
+        <tr>
+          <td><input type="hidden" name="shown_variant" value="{{ v.variant_id }}">
+            <input type="checkbox" class="variant" name="stock_variant" value="{{ v.variant_id }}" {{ 'checked' if v.checked }} aria-label="Stock {{ v.title }}"></td>
+          <td>{{ v.title }}{% if v.status != 'ACTIVE' %} <span class="pill">{{ v.status|lower }}</span>{% endif %}</td>
+          <td class="small">{{ v.sku or '' }}</td>
+          <td class="num">{{ v.quantity if v.tracked else '—' }}</td>
+          <td>{% if v.linked %}<span class="pill on">in inventory</span>{% endif %}</td>
+        </tr>
+        {% endfor %}
+      </table></div>
+    </details>
+  </section>
+  {% endfor %}
+  <div class="actions"><button class="primary">Save choices</button><a class="btn" href="{{ url_for('views.shopify') }}">Cancel</a></div>
+</form>
+<script>
+  document.querySelectorAll('.vendor').forEach(function (box) {
+    const toggle = box.querySelector('.vendor-toggle');
+    const items = Array.from(box.querySelectorAll('.variant'));
+    const count = box.querySelector('.vendor-count');
+    function refresh() {
+      const n = items.filter(i => i.checked).length;
+      count.textContent = n;
+      toggle.checked = n === items.length;
+      toggle.indeterminate = n > 0 && n < items.length;
+    }
+    toggle.addEventListener('change', function () { items.forEach(i => i.checked = toggle.checked); refresh(); });
+    items.forEach(i => i.addEventListener('change', refresh));
+    refresh();
+  });
+</script>
+{% endblock %}

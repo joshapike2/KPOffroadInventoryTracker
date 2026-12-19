@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% block title %}Share stock{% endblock %}
+{% block content %}
+<h1>Share one stock count</h1>
+<p class="muted">These items will have one shared count. Selling, receiving or building any of them changes it, and every linked Shopify listing is kept at the same number.</p>
+<form method="post" action="{{ url_for('views.items_link') }}" class="panel">
+  <h2>Whose count should the group keep?</h2>
+  <div class="table-wrap"><table>
+    <tr><th style="width:1%"></th><th>Item</th><th>SKU</th><th class="num">On hand now</th></tr>
+    {% for i in items %}
+    <tr>
+      <td><input type="hidden" name="ids" value="{{ i.id }}">
+        <input type="radio" name="source_id" value="{{ i.id }}" id="src{{ i.id }}" {{ 'checked' if loop.first }}></td>
+      <td><label for="src{{ i.id }}" style="color:inherit; font-size:inherit; margin:0">{{ i.name }}</label>
+        {% if i.stock_source %}<span class="small muted">already shares with {{ i.stock_source.name }}</span>{% endif %}</td>
+      <td class="small">{{ i.sku or '' }}</td>
+      <td class="num">{{ i.on_hand }}</td>
+    </tr>
+    {% endfor %}
+  </table></div>
+  <div style="margin-top:12px">
+    <label style="display:flex; gap:8px; align-items:center; color:inherit"><input type="radio" name="mode" value="keep" checked> Keep only the chosen item's count (best when they're the same physical stock counted more than once)</label>
+    <label style="display:flex; gap:8px; align-items:center; color:inherit"><input type="radio" name="mode" value="add"> Add all their counts together</label>
+  </div>
+  <div class="actions">
+    <button class="primary">Share stock</button>
+    <a class="btn" href="{{ back or url_for('views.items') }}">Cancel</a>
+  </div>
+</form>
+{% endblock %}

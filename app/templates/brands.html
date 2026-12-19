@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% block title %}Brands{% endblock %}
+{% block content %}
+<h1>Brands</h1>
+<p class="muted">This is each brand's default. Products follow it unless you set them individually (on the product's Edit page, in bulk on the Items list, or during the Shopify import). Orders for drop-shipped products are ignored.</p>
+
+<form class="panel row" method="post" action="{{ url_for('views.brand_create') }}">
+  <div style="flex:1 1 220px"><label>New brand</label><input name="name" required style="width:100%"></div>
+  <div><label>Fulfilment</label>
+    <select name="stocked"><option value="1">We stock it</option><option value="0">Drop-shipped</option></select></div>
+  <div><button class="primary">Add brand</button></div>
+</form>
+
+<div class="panel table-wrap">
+  <table>
+    <tr><th>Brand</th><th class="num">Items</th><th>Fulfilment</th></tr>
+    {% for b, n in rows %}
+    <tr>
+      <td><a href="{{ url_for('views.items', brand=b.id, show='all') }}">{{ b.name }}</a></td>
+      <td class="num">{{ n }}</td>
+      <td>
+        <form method="post" action="{{ url_for('views.brand_update', brand_id=b.id) }}" class="row">
+          <select name="stocked" onchange="this.form.submit()">
+            <option value="1" {{ 'selected' if b.stocked }}>We stock it</option>
+            <option value="0" {{ 'selected' if not b.stocked }}>Drop-shipped</option>
+          </select>
+          <noscript><button>Save</button></noscript>
+        </form>
+      </td>
+    </tr>
+    {% else %}
+    <tr><td colspan="3" class="muted">No brands yet. Add one above, or import from Shopify; each Shopify vendor becomes a brand.</td></tr>
+    {% endfor %}
+  </table>
+</div>
+{% endblock %}

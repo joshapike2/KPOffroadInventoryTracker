@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}Inventory{% endblock %} · Shop Inventory</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  {% if session.logged_in or not config.APP_PASSWORD %}
+  <header class="top">
+    <a class="brand" href="{{ url_for('views.dashboard') }}">Shop Inventory</a>
+    <nav>
+      {% set ep = request.endpoint or '' %}
+      <a href="{{ url_for('views.dashboard') }}" class="{{ 'on' if ep == 'views.dashboard' }}">Dashboard</a>
+      <a href="{{ url_for('views.items') }}" class="{{ 'on' if ep.startswith('views.item') }}">Items</a>
+      <a href="{{ url_for('views.orders') }}" class="{{ 'on' if ep.startswith('views.orders') }}">Orders</a>
+      <a href="{{ url_for('views.brands') }}" class="{{ 'on' if ep.startswith('views.brand') }}">Brands</a>
+      <a href="{{ url_for('views.activity') }}" class="{{ 'on' if ep == 'views.activity' }}">Activity</a>
+      <a href="{{ url_for('views.shopify') }}" class="{{ 'on' if ep.startswith('views.shopify') }}">Shopify</a>
+      {% if config.APP_PASSWORD %}
+      <form method="post" action="{{ url_for('views.logout') }}" class="inline"><button class="link">Log out</button></form>
+      {% endif %}
+    </nav>
+  </header>
+  {% if not config.APP_PASSWORD %}
+  <div class="banner warn">No APP_PASSWORD is set, so anyone with the link can open this app. Fine for local testing; set one before deploying.</div>
+  {% endif %}
+  {% endif %}
+  <main>
+    {% for cat, msg in get_flashed_messages(with_categories=true) %}
+    <div class="flash {{ cat }}">{{ msg }}</div>
+    {% endfor %}
+    {% block content %}{% endblock %}
+  </main>
+</body>
+</html>

@@ -1,0 +1,835 @@
+import hmac
+from datetime import datetime, timedelta, timezone
+
+from flask import (
+    Blueprint,
+    current_app,
+    flash,
+    redirect,
+    render_template,
+    request,
+    session,
+    url_for,
+)
+from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError
+
+from . import inventory
+from .models import (
+    BomLine,
+    Brand,
+    Item,
+    Movement,
+    OptionRule,
+    OrderLine,
+    ProcessedOrder,
+    Setting,
+    db,
+)
+from .shopify import ShopifyClient, ShopifyError
+from .sync import push_counts
+
+bp = Blueprint("views", __name__)
+
+
+# ---- helpers ----------------------------------------------------------------
+
+
+def _int(value, default=0):
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+def _float_or_none(value):
+    try:
+        return float(str(value).strip().lstrip("$"))
+    except (TypeError, ValueError):
+        return None
+
+
+def _blank_to_none(value):
+    value = (value or "").strip()
+    return value or None
+
+
+def _push_to_shopify(items):
+    """After a manual change, send new counts to Shopify (including shared-stock items)."""
+    try:
+        n = push_counts(items)
+        if n:
+            flash(f"Updated Shopify stock for {n} product(s).", "ok")
+    except ShopifyError as e:
+        flash(f"Saved here, but couldn't update Shopify: {e}", "error")
+
+
+# ---- auth -------------------------------------------------------------------
+
+
+@bp.route("/login", methods=["GET", "POST"])
+def login():
+    if request.method == "POST":
+        expected = current_app.config["APP_PASSWORD"]
+        if expected and hmac.compare_digest(request.form.get("password", ""), expected):
+            session.permanent = True
+            session["logged_in"] = True
+            target = request.args.get("next", "")
+            return redirect(target if target.startswith("/") and not target.startswith("//") else "/")
+        flash("Wrong password.", "error")
+    return render_template("login.html")
+
+
+@bp.post("/logout")
+def logout():
+    session.clear()
+    return redirect(url_for("views.login"))
+
+
+@bp.get("/healthz")
+def healthz():
+    return {"ok": True}
+
+
+# ---- dashboard --------------------------------------------------------------
+
+
+def _tracked_items_query():
+    return select(Item).outerjoin(Brand).where(Item.tracked_clause())
+
+
+@bp.get("/")
+def dashboard():
+    items = db.session.scalars(_tracked_items_query()).all()
+    low = sorted((i for i in items if i.low), key=lambda i: i.on_hand - i.reorder_point)
+    negative = [i for i in items if i.on_hand < 0]
+    sold_out = sorted(
+        (i for i in items if i.kind == "product" and not i.stock_source_id and i.available <= 0),
+        key=lambda i: i.name.lower(),
+    )
+    value = sum((i.unit_cost or 0) * max(i.on_hand, 0) for i in items if not i.stock_source_id)
+    recent = db.session.scalars(
+        select(Movement).order_by(Movement.id.desc()).limit(12)
+    ).all()
+    orders = db.session.scalars(
+        select(ProcessedOrder).order_by(ProcessedOrder.id.desc()).limit(8)
+    ).all()
+    return render_template(
+        "dashboard.html",
+        products=sum(1 for i in items if i.kind == "product"),
+        parts=sum(1 for i in items if i.kind == "part"),
+        low=low,
+        negative=negative,
+        sold_out=sold_out,
+        value=value,
+        recent=recent,
+        orders=orders,
+    )
+
+
+# ---- items ------------------------------------------------------------------
+
+
+@bp.get("/items")
+def items():
+    kind = request.args.get("kind", "")
+    brand_id = request.args.get("brand", "")
+    q = request.args.get("q", "").strip()
+    show = request.args.get("show", "")
+    stmt = select(Item).outerjoin(Brand).order_by(Brand.name.nulls_first(), Item.name)
+    if show == "archived":
+        stmt = stmt.where(Item.archived.is_(True))
+    elif show == "all":
+        stmt = stmt.where(Item.archived.is_(False))
+    elif show == "dropship":
+        stmt = stmt.where(Item.archived.is_(False), ~Item.tracked_clause())
+    else:
+        stmt = stmt.where(Item.tracked_clause())
+    if kind in ("product", "part"):
+        stmt = stmt.where(Item.kind == kind)
+    if brand_id == "none":
+        stmt = stmt.where(Item.brand_id.is_(None))
+    elif brand_id:
+        stmt = stmt.where(Item.brand_id == _int(brand_id))
+    if q:
+        like = f"%{q.lower()}%"
+        stmt = stmt.where(or_(func.lower(Item.name).like(like), func.lower(Item.sku).like(like)))
+    rows = db.session.scalars(stmt).all()
+    if show == "low":
+        rows = [i for i in rows if i.low or i.on_hand < 0]
+    brands = db.session.scalars(select(Brand).order_by(Brand.name)).all()
+    return render_template(
+        "items.html", items=rows, brands=brands, kind=kind, brand_id=brand_id, q=q, show=show
+    )
+
+
+def _fill_item(item, form):
+    item.kind = "part" if form.get("kind") == "part" else "product"
+    item.name = form.get("name", "").strip()
+    item.sku = _blank_to_none(form.get("sku"))
+    item.brand_id = _int(form.get("brand_id"), None) or None
+    item.reorder_point = max(0, _int(form.get("reorder_point")))
+    item.unit_cost = _float_or_none(form.get("unit_cost"))
+    item.location = _blank_to_none(form.get("location"))
+    item.supplier = _blank_to_none(form.get("supplier"))
+    item.notes = _blank_to_none(form.get("notes"))
+    item.stocked = {"yes": True, "no": False}.get(form.get("stocked"))
+    item.made_to_order = bool(form.get("made_to_order")) and item.kind == "product"
+    variant = _blank_to_none(form.get("shopify_variant_id"))
+    if variant != item.shopify_variant_id:
+        item.shopify_variant_id = variant
+        item.shopify_inventory_item_id = _blank_to_none(form.get("shopify_inventory_item_id"))
+
+
+def _fill_bom(item, form):
+    """Replace the parts list from the form's bom_component/bom_qty rows."""
+    if "bom_present" not in form:
+        return
+    wanted = {}
+    if item.kind == "product":
+        for cid, qty in zip(form.getlist("bom_component"), form.getlist("bom_qty")):
+            cid, qty = _int(cid, None), _int(qty, 0)
+            if cid and qty > 0 and cid != item.id:
+                wanted[cid] = wanted.get(cid, 0) + qty
+    for line in list(item.components):
+        if line.component_id in wanted:
+            line.quantity = wanted.pop(line.component_id)
+        else:
+            item.components.remove(line)
+    for cid, qty in wanted.items():
+        component = db.session.get(Item, cid)
+        if component:
+            item.components.append(BomLine(component=component, quantity=qty))
+
+
+def _form_context(item):
+    others = [
+        i
+        for i in db.session.scalars(
+            select(Item).where(Item.archived.is_(False)).order_by(Item.kind, Item.name)
+        )
+        if i.id != item.id
+    ]
+    return {
+        "item": item,
+        "brands": db.session.scalars(select(Brand).order_by(Brand.name)).all(),
+        "part_choices": others,
+        "link_choices": others,
+        "shared_with": [i for i in item.stock_group if i.id != item.id] if item.id else [],
+    }
+
+
+def _apply_links(item, form):
+    """Handle the 'Shares stock with' list. Returns a message or None."""
+    if "share_present" not in form:
+        return None
+    wanted = {i for i in (_int(v, None) for v in form.getlist("share_ids")) if i and i != item.id}
+    current = {i.id for i in item.stock_group if i.id != item.id}
+    if wanted == current:
+        return None
+
+    old_group = [i for i in item.stock_group if i.id != item.id]
+    removed = [i for i in old_group if i.id not in wanted]
+    root = item.stock_root
+    if root.id != item.id and root.id not in wanted:
+        # The item holding the shared count was removed. This item takes over the
+        # count, and everything still wanted moves over to it; the removed items
+        # stay together with the old holder.
+        inventory.unlink_stock(item)
+        root = item
+        to_link_ids = wanted
+    else:
+        for other in removed:
+            inventory.unlink_stock(other)
+        to_link_ids = wanted - current
+
+    to_link = db.session.scalars(select(Item).where(Item.id.in_(to_link_ids))).all()
+    added = [i for i in to_link if i.id not in current]
+    if to_link:
+        inventory.link_stock(to_link, root, add_counts=form.get("share_add_counts") == "1")
+
+    parts = []
+    if added:
+        parts.append("Now sharing stock with " + ", ".join(i.name for i in added) + ".")
+    if removed:
+        parts.append(
+            "Unlinked " + ", ".join(i.name for i in removed)
+            + " (each keeps the shared count; recount if needed)."
+        )
+    return " ".join(parts) or None
+
+
+@bp.route("/items/new", methods=["GET", "POST"])
+def item_new():
+    item = Item(kind=request.args.get("kind", "product"))
+    if request.method == "POST":
+        _fill_item(item, request.form)
+        if not item.name:
+            flash("Name is required.", "error")
+            return render_template("item_form.html", **_form_context(item))
+        db.session.add(item)
+        try:
+            db.session.flush()
+        except IntegrityError:
+            db.session.rollback()
+            flash("That SKU or Shopify variant is already used by another item.", "error")
+            return render_template("item_form.html", **_form_context(item))
+        _fill_bom(item, request.form)
+        start = _int(request.form.get("on_hand"))
+        if start:
+            inventory.change_stock(item, start, "count", note="Starting quantity")
+        link_msg = _apply_links(item, request.form)
+        db.session.commit()
+        flash(f"Added {item.name}." + (f" {link_msg}" if link_msg else ""), "ok")
+        if link_msg:
+            _push_to_shopify([item])
+        return redirect(url_for("views.item_detail", item_id=item.id))
+    return render_template("item_form.html", **_form_context(item))
+
+
+@bp.route("/items/<int:item_id>/edit", methods=["GET", "POST"])
+def item_edit(item_id):
+    item = db.get_or_404(Item, item_id)
+    if request.method == "POST":
+        _fill_item(item, request.form)
+        if not item.name:
+            db.session.rollback()
+            flash("Name is required.", "error")
+            return redirect(url_for("views.item_edit", item_id=item_id))
+        try:
+            _fill_bom(item, request.form)
+            link_msg = _apply_links(item, request.form)
+            db.session.commit()
+        except IntegrityError:
+            db.session.rollback()
+            flash("That SKU or Shopify variant is already used by another item.", "error")
+            return redirect(url_for("views.item_edit", item_id=item_id))
+        flash("Saved." + (f" {link_msg}" if link_msg else ""), "ok")
+        if link_msg or item.parts_based:
+            _push_to_shopify([item])
+        return redirect(url_for("views.item_detail", item_id=item.id))
+    return render_template("item_form.html", **_form_context(item))
+
+
+@bp.get("/items/<int:item_id>")
+def item_detail(item_id):
+    item = db.get_or_404(Item, item_id)
+    # Shared stock is recorded on the group's source, so show its history too.
+    history_ids = {item.id, item.stock_root.id}
+    history = db.session.scalars(
+        select(Movement)
+        .where(Movement.item_id.in_(history_ids))
+        .order_by(Movement.id.desc())
+        .limit(100)
+    ).all()
+    used_in = db.session.scalars(select(BomLine).where(BomLine.component_id == item.id)).all()
+    candidates, all_parts, option_totals, seen = [], [], [], {}
+    if item.kind == "product":
+        all_parts = [
+            i
+            for i in db.session.scalars(
+                select(Item).where(Item.archived.is_(False)).order_by(Item.kind, Item.name)
+            )
+            if i.id != item.id
+        ]
+        taken = {line.component_id for line in item.components}
+        candidates = [i for i in all_parts if i.id not in taken]
+        lines = _lines_since(365, item_id=item.id)
+        option_totals = _option_totals(lines)
+        for _p, name, value, _u, _o in option_totals:
+            seen.setdefault(name, set()).add(value)
+    return render_template(
+        "item_detail.html",
+        item=item,
+        history=history,
+        used_in=used_in,
+        candidates=candidates,
+        all_parts=all_parts,
+        option_totals=option_totals,
+        seen_names=sorted(seen),
+        seen_values=sorted({v for vals in seen.values() for v in vals}),
+    )
+
+
+@bp.post("/items/<int:item_id>/stock")
+def item_stock(item_id):
+    item = db.get_or_404(Item, item_id)
+    action = request.form.get("action")
+    qty = _int(request.form.get("qty"), None)
+    note = _blank_to_none(request.form.get("note"))
+    if qty is None or qty < 0 or (qty == 0 and action != "count"):
+        flash("Enter a quantity.", "error")
+        return redirect(url_for("views.item_detail", item_id=item_id))
+    touched = [item]
+    if action == "receive":
+        inventory.change_stock(item, qty, "receive", note=note)
+        msg = f"Received {qty}."
+    elif action == "remove":
+        inventory.change_stock(item, -qty, "adjust", note=note or "Removed")
+        msg = f"Removed {qty}."
+    elif action == "count":
+        inventory.set_count(item, qty, note=note)
+        msg = f"Count set to {qty}."
+    elif action == "build":
+        if not item.components:
+            flash("Add parts to this product before building it.", "error")
+            return redirect(url_for("views.item_detail", item_id=item_id))
+        short = [
+            line.component.name
+            for line in item.components
+            if line.component.on_hand < line.quantity * qty
+        ]
+        inventory.build(item, qty, note=note)
+        touched += [line.component for line in item.components]
+        msg = f"Built {qty}."
+        if short:
+            msg += " Not enough on hand for: " + ", ".join(short) + " (now negative)."
+    else:
+        flash("Unknown action.", "error")
+        return redirect(url_for("views.item_detail", item_id=item_id))
+    db.session.commit()
+    flash(msg, "ok")
+    _push_to_shopify(touched)
+    return redirect(url_for("views.item_detail", item_id=item_id))
+
+
+@bp.post("/items/<int:item_id>/bom")
+def bom_add(item_id):
+    item = db.get_or_404(Item, item_id)
+    component = db.get_or_404(Item, _int(request.form.get("component_id")))
+    qty = max(1, _int(request.form.get("quantity"), 1))
+    if component.id == item.id:
+        flash("An item can't be a part of itself.", "error")
+    else:
+        existing = next((l for l in item.components if l.component_id == component.id), None)
+        if existing:
+            existing.quantity = qty
+        else:
+            item.components.append(BomLine(component=component, quantity=qty))
+        db.session.commit()
+        if item.parts_based:
+            _push_to_shopify([item])
+    return redirect(url_for("views.item_detail", item_id=item_id))
+
+
+@bp.post("/items/<int:item_id>/bom/<int:line_id>/delete")
+def bom_delete(item_id, line_id):
+    line = db.get_or_404(BomLine, line_id)
+    if line.product_id == item_id:
+        product = line.product
+        db.session.delete(line)
+        db.session.commit()
+        db.session.expire(product, ["components"])
+        if product.parts_based:
+            _push_to_shopify([product])
+    return redirect(url_for("views.item_detail", item_id=item_id))
+
+
+@bp.post("/items/bulk")
+def items_bulk():
+    ids = [_int(i) for i in request.form.getlist("ids")]
+    action = request.form.get("action")
+    if action == "link":
+        rows = db.session.scalars(select(Item).where(Item.id.in_(ids)).order_by(Item.name)).all()
+        if len(rows) < 2:
+            flash("Tick at least two items to share one stock count.", "error")
+            return redirect(request.form.get("back") or url_for("views.items"))
+        return render_template("link_confirm.html", items=rows, back=request.form.get("back"))
+    values = {"stock": True, "dropship": False, "brand": None}
+    if not ids or action not in values:
+        flash("Tick some items and choose an action.", "error")
+    else:
+        rows = db.session.scalars(select(Item).where(Item.id.in_(ids))).all()
+        for item in rows:
+            item.stocked = values[action]
+        db.session.commit()
+        label = {"stock": "stocked", "dropship": "drop-shipped", "brand": "following their brand"}[action]
+        flash(f"{len(rows)} item(s) now {label}.", "ok")
+    return redirect(request.form.get("back") or url_for("views.items"))
+
+
+@bp.post("/items/link")
+def items_link():
+    rows = db.session.scalars(
+        select(Item).where(Item.id.in_([_int(i) for i in request.form.getlist("ids")]))
+    ).all()
+    source = db.session.get(Item, _int(request.form.get("source_id")))
+    if source is None or len(rows) < 2:
+        flash("Choose which item's count to use.", "error")
+        return redirect(url_for("views.items"))
+    source = source.stock_root
+    inventory.link_stock(rows, source, add_counts=request.form.get("mode") == "add")
+    db.session.commit()
+    flash(f"{len(rows)} items now share one stock count ({source.on_hand} on hand).", "ok")
+    _push_to_shopify([source])
+    return redirect(url_for("views.item_detail", item_id=source.id))
+
+
+@bp.post("/items/<int:item_id>/unlink")
+def item_unlink(item_id):
+    item = db.get_or_404(Item, item_id)
+    inventory.unlink_stock(item)
+    db.session.commit()
+    flash(f"{item.name} has its own count again ({item.on_hand}). Recount it if needed.", "ok")
+    return redirect(request.form.get("back") or url_for("views.item_detail", item_id=item_id))
+
+
+@bp.post("/items/<int:item_id>/archive")
+def item_archive(item_id):
+    item = db.get_or_404(Item, item_id)
+    item.archived = not item.archived
+    db.session.commit()
+    flash("Archived." if item.archived else "Restored.", "ok")
+    return redirect(url_for("views.item_detail", item_id=item_id))
+
+
+# ---- brands -----------------------------------------------------------------
+
+
+@bp.get("/brands")
+def brands():
+    rows = db.session.execute(
+        select(Brand, func.count(Item.id))
+        .outerjoin(Item, (Item.brand_id == Brand.id) & Item.archived.is_(False))
+        .group_by(Brand.id)
+        .order_by(Brand.name)
+    ).all()
+    return render_template("brands.html", rows=rows)
+
+
+@bp.post("/brands")
+def brand_create():
+    name = request.form.get("name", "").strip()
+    if not name:
+        flash("Brand name is required.", "error")
+    else:
+        db.session.add(Brand(name=name, stocked=request.form.get("stocked") == "1"))
+        try:
+            db.session.commit()
+            flash(f"Added {name}.", "ok")
+        except IntegrityError:
+            db.session.rollback()
+            flash("That brand already exists.", "error")
+    return redirect(url_for("views.brands"))
+
+
+@bp.post("/brands/<int:brand_id>")
+def brand_update(brand_id):
+    brand = db.get_or_404(Brand, brand_id)
+    if "stocked" in request.form:
+        brand.stocked = request.form["stocked"] == "1"
+    if request.form.get("name", "").strip():
+        brand.name = request.form["name"].strip()
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        flash("Another brand already has that name.", "error")
+    return redirect(url_for("views.brands"))
+
+
+# ---- orders & options -------------------------------------------------------
+
+
+def _since(days):
+    return datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=days)
+
+
+def _option_totals(lines):
+    """[(product, option, value, units, orders)] sorted by product, option, units."""
+    totals = {}
+    for line in lines:
+        product = line.item.name if line.item else line.title
+        for name, value in line.properties:
+            key = (product, name, value)
+            units, orders = totals.get(key, (0, set()))
+            totals[key] = (units + line.quantity, orders | {line.order_id})
+    rows = [(p, n, v, u, len(o)) for (p, n, v), (u, o) in totals.items()]
+    return sorted(rows, key=lambda r: (r[0].lower(), r[1].lower(), -r[3]))
+
+
+def _lines_since(days, item_id=None):
+    stmt = (
+        select(OrderLine)
+        .join(ProcessedOrder)
+        .where(ProcessedOrder.processed_at >= _since(days), ProcessedOrder.status == "applied")
+    )
+    if item_id:
+        stmt = stmt.where(OrderLine.item_id == item_id)
+    return db.session.scalars(stmt).all()
+
+
+@bp.get("/orders")
+def orders():
+    days = _int(request.args.get("days"), 30) or 30
+    q = request.args.get("q", "").strip().lower()
+    recent = db.session.scalars(
+        select(ProcessedOrder)
+        .where(ProcessedOrder.processed_at >= _since(days))
+        .order_by(ProcessedOrder.id.desc())
+        .limit(300)
+    ).all()
+    if q:
+        recent = [
+            o for o in recent
+            if q in (o.order_name or "").lower()
+            or any(q in (l.title or "").lower() or any(q in v.lower() for _, v in l.properties) for l in o.lines)
+        ]
+    totals = _option_totals(_lines_since(days))
+    return render_template("orders.html", orders=recent, totals=totals, days=days, q=q)
+
+
+@bp.get("/orders.csv")
+def orders_csv():
+    import csv
+    import io
+
+    days = _int(request.args.get("days"), 30) or 30
+    rows = db.session.execute(
+        select(OrderLine, ProcessedOrder)
+        .join(ProcessedOrder)
+        .where(ProcessedOrder.processed_at >= _since(days))
+        .order_by(ProcessedOrder.id, OrderLine.id)
+    ).all()
+    names = []
+    for line, _ in rows:
+        for name, _v in line.properties:
+            if name not in names:
+                names.append(name)
+    buf = io.StringIO()
+    out = csv.writer(buf)
+    out.writerow(["Order", "Date (UTC)", "Status", "Product", "SKU", "Qty", "Tracked item"] + names)
+    for line, order in rows:
+        props = dict(line.properties)
+        out.writerow(
+            [order.order_name, order.processed_at.strftime("%Y-%m-%d %H:%M"), order.status,
+             line.title, line.sku or "", line.quantity, line.item.name if line.item else ""]
+            + [props.get(n, "") for n in names]
+        )
+    return current_app.response_class(
+        buf.getvalue(),
+        mimetype="text/csv",
+        headers={"Content-Disposition": f"attachment; filename=orders-last-{days}-days.csv"},
+    )
+
+
+@bp.post("/items/<int:item_id>/options")
+def option_rule_add(item_id):
+    item = db.get_or_404(Item, item_id)
+    component = db.get_or_404(Item, _int(request.form.get("component_id")))
+    name = request.form.get("option_name", "").strip()
+    value = request.form.get("option_value", "").strip() or "*"
+    qty = max(1, _int(request.form.get("quantity"), 1))
+    if not name:
+        flash("Enter the option name exactly as it appears on orders.", "error")
+    elif component.id == item.id:
+        flash("A product can't use itself as an option part.", "error")
+    else:
+        item.option_rules.append(
+            OptionRule(option_name=name, option_value=value, component=component, quantity=qty)
+        )
+        db.session.commit()
+        flash(f"Added: {name} = {value} uses {qty} × {component.name}.", "ok")
+    return redirect(url_for("views.item_detail", item_id=item_id) + "#options")
+
+
+@bp.post("/items/<int:item_id>/options/<int:rule_id>/delete")
+def option_rule_delete(item_id, rule_id):
+    rule = db.get_or_404(OptionRule, rule_id)
+    if rule.product_id == item_id:
+        db.session.delete(rule)
+        db.session.commit()
+    return redirect(url_for("views.item_detail", item_id=item_id) + "#options")
+
+
+# ---- activity ---------------------------------------------------------------
+
+
+@bp.get("/activity")
+def activity():
+    reason = request.args.get("reason", "")
+    stmt = select(Movement).order_by(Movement.id.desc()).limit(500)
+    if reason:
+        stmt = stmt.where(Movement.reason == reason)
+    return render_template("activity.html", moves=db.session.scalars(stmt).all(), reason=reason)
+
+
+# ---- shopify ----------------------------------------------------------------
+
+
+@bp.get("/shopify")
+def shopify():
+    cfg = current_app.config
+    orders = db.session.scalars(
+        select(ProcessedOrder).order_by(ProcessedOrder.id.desc()).limit(25)
+    ).all()
+    linked = db.session.scalar(select(func.count(Item.id)).where(Item.shopify_variant_id.is_not(None)))
+    return render_template(
+        "shopify.html",
+        cfg=cfg,
+        orders=orders,
+        linked=linked,
+        last_sync=Setting.get("last_order_sync"),
+        tracking_started=Setting.get("tracking_started_at"),
+        webhook_base=(cfg["APP_URL"] or request.host_url.rstrip("/")) + "/webhooks/shopify",
+    )
+
+
+@bp.post("/shopify/test")
+def shopify_test():
+    try:
+        shop = ShopifyClient.from_config().shop_name()
+        flash(f"Connected to {shop['name']} ({shop['myshopifyDomain']}).", "ok")
+    except ShopifyError as e:
+        flash(str(e), "error")
+    return redirect(url_for("views.shopify"))
+
+
+@bp.post("/shopify/webhooks")
+def shopify_register_webhooks():
+    base = current_app.config["APP_URL"]
+    if not base.startswith("https://"):
+        flash("Set APP_URL to this app's public https:// address first.", "error")
+        return redirect(url_for("views.shopify"))
+    try:
+        client = ShopifyClient.from_config()
+        client.register_webhook("ORDERS_CREATE", f"{base}/webhooks/shopify/orders-create")
+        client.register_webhook("ORDERS_CANCELLED", f"{base}/webhooks/shopify/orders-cancelled")
+        flash("Webhooks registered. New orders will update stock automatically.", "ok")
+    except ShopifyError as e:
+        flash(str(e), "error")
+    return redirect(url_for("views.shopify"))
+
+
+@bp.post("/shopify/sync-orders")
+def shopify_sync_orders():
+    started = Setting.get("tracking_started_at")
+    last = Setting.get("last_order_sync")
+    # Look back a day past the last sync to catch anything a webhook missed.
+    since = started
+    if last:
+        overlap = datetime.strptime(last, "%Y-%m-%dT%H:%M:%SZ") - timedelta(days=1)
+        since = max(started, overlap.strftime("%Y-%m-%dT%H:%M:%SZ"))
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        orders = ShopifyClient.from_config().orders_since(since)
+    except ShopifyError as e:
+        flash(str(e), "error")
+        return redirect(url_for("views.shopify"))
+    new, changed = 0, []
+    for order in orders:
+        result = inventory.apply_order(order, source="sync")
+        if result.startswith("applied"):
+            new += 1
+            changed.append(order["id"])
+        elif order.get("cancelled_at") and inventory.cancel_order(order).startswith("restocked"):
+            changed.append(order["id"])
+    Setting.put("last_order_sync", now)
+    db.session.commit()
+    flash(f"Checked {len(orders)} order(s) since {since}; {new} were new.", "ok")
+    touched = [i for oid in changed for i in inventory.items_changed_by_order(oid)]
+    if touched:
+        try:
+            n = push_counts(touched, include_self=False)
+            if n:
+                flash(f"Updated Shopify stock for {n} related product(s).", "ok")
+        except ShopifyError as e:
+            flash(f"Orders applied, but couldn't update Shopify: {e}", "error")
+    return redirect(url_for("views.shopify"))
+
+
+@bp.post("/shopify/import")
+def shopify_import_preview():
+    try:
+        variants = ShopifyClient.from_config().variants()
+    except ShopifyError as e:
+        flash(str(e), "error")
+        return redirect(url_for("views.shopify"))
+    known = {b.name: b for b in db.session.scalars(select(Brand))}
+    vendors = {}
+    for v in variants:
+        if v["status"] == "ARCHIVED":
+            continue
+        item = inventory.find_item(v["variant_id"], v["sku"])
+        v["linked"] = item is not None
+        # Pre-tick what's already tracked; for new products, follow the brand.
+        if item is not None:
+            v["checked"] = item.tracked
+        else:
+            brand = known.get(v["vendor"])
+            v["checked"] = brand.stocked if brand else False
+        vendors.setdefault(v["vendor"], []).append(v)
+    return render_template(
+        "shopify_import.html",
+        vendors=sorted(vendors.items(), key=lambda kv: kv[0].lower()),
+        known=known,
+    )
+
+
+@bp.post("/shopify/import/apply")
+def shopify_import_apply():
+    chosen = set(request.form.getlist("stock_variant"))
+    shown = set(request.form.getlist("shown_variant"))
+    try:
+        variants = ShopifyClient.from_config().variants()
+    except ShopifyError as e:
+        flash(str(e), "error")
+        return redirect(url_for("views.shopify"))
+
+    # Starting counts come from Shopify right now, so until the first order is
+    # processed, order sync should start from this moment too (otherwise orders
+    # placed between setup and import would be subtracted twice).
+    if not db.session.scalar(select(func.count(ProcessedOrder.id))):
+        Setting.put("tracking_started_at", datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+
+    # Only touch products that were on the page the user just submitted.
+    variants = [v for v in variants if v["variant_id"] in shown]
+    brands = {b.name: b for b in db.session.scalars(select(Brand))}
+    by_vendor = {}
+    for v in variants:
+        by_vendor.setdefault(v["vendor"], []).append(v["variant_id"] in chosen)
+    for name, picks in by_vendor.items():
+        if name not in brands:
+            # New brands default to "stocked" only if every product was ticked.
+            brands[name] = Brand(name=name, stocked=all(picks))
+            db.session.add(brands[name])
+    db.session.flush()
+
+    created = linked = stocked = dropped = 0
+    for v in variants:
+        want = v["variant_id"] in chosen
+        item = inventory.find_item(v["variant_id"], v["sku"])
+        if item is None and not want:
+            continue  # drop-shipped and not in the system: nothing to record
+        if item is None:
+            item = Item(
+                kind="product",
+                name=v["title"],
+                sku=v["sku"],
+                brand=brands[v["vendor"]],
+                shopify_variant_id=v["variant_id"],
+            )
+            db.session.add(item)
+            db.session.flush()
+            if v["tracked"] and v["quantity"]:
+                inventory.change_stock(item, v["quantity"], "import", note="Starting count from Shopify")
+            created += 1
+        elif not item.shopify_variant_id:
+            item.shopify_variant_id = v["variant_id"]
+            linked += 1
+        item.shopify_inventory_item_id = v["inventory_item_id"]
+        item.shopify_title = v["title"]
+        if item.tracked != want:
+            item.stocked = want
+            if want:
+                item.archived = False
+            stocked += want
+            dropped += not want
+    db.session.commit()
+    parts = [f"Imported {created} new product(s)", f"linked {linked} existing item(s)"]
+    if stocked:
+        parts.append(f"marked {stocked} as stocked")
+    if dropped:
+        parts.append(f"marked {dropped} as drop-shipped")
+    flash(", ".join(parts) + ".", "ok")
+    return redirect(url_for("views.items"))

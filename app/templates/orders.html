@@ -1,0 +1,58 @@
+{% extends "base.html" %}
+{% block title %}Orders{% endblock %}
+{% block content %}
+<div class="head">
+  <h1>Orders</h1>
+  <a class="btn" href="{{ url_for('views.orders_csv', days=days) }}">Download CSV (last {{ days }} days)</a>
+</div>
+
+<form class="panel row" method="get">
+  <div><label>Period</label>
+    <select name="days">
+      {% for d, label in [(7, 'Last 7 days'), (30, 'Last 30 days'), (90, 'Last 90 days'), (365, 'Last year')] %}
+      <option value="{{ d }}" {{ 'selected' if days == d }}>{{ label }}</option>
+      {% endfor %}
+    </select></div>
+  <div style="flex:1 1 220px"><label>Search orders</label><input name="q" value="{{ q }}" placeholder="Order #, product or option value" style="width:100%"></div>
+  <div><button>Show</button></div>
+</form>
+
+<section class="panel">
+  <h2>Options chosen</h2>
+  <p class="small muted">Totals of the options customers picked (Infinite Options and other line-item properties) on orders that weren't cancelled.</p>
+  <div class="table-wrap"><table>
+    <tr><th>Product</th><th>Option</th><th>Choice</th><th class="num">Units</th><th class="num">Orders</th></tr>
+    {% for product, name, value, units, n in totals %}
+    <tr><td>{{ product }}</td><td class="small">{{ name }}</td><td>{{ value }}</td><td class="num">{{ units }}</td><td class="num">{{ n }}</td></tr>
+    {% else %}
+    <tr><td colspan="5" class="muted">No orders with options in this period.</td></tr>
+    {% endfor %}
+  </table></div>
+</section>
+
+<section class="panel">
+  <h2>Orders</h2>
+  <div class="table-wrap"><table>
+    <tr><th>Order</th><th>Items and options</th><th>Status</th><th>Received</th></tr>
+    {% for o in orders %}
+    <tr>
+      <td><b>{{ o.order_name }}</b></td>
+      <td>
+        {% for l in o.lines %}
+        <div style="margin-bottom:4px">
+          {{ l.quantity }} × {% if l.item %}<a href="{{ url_for('views.item_detail', item_id=l.item_id) }}">{{ l.title }}</a>{% else %}{{ l.title }}{% endif %}
+          {% if l.item and l.item.tracked %}<span class="pill on">tracked</span>{% endif %}
+          {% if l.properties %}<div class="small muted">{% for n, v in l.properties %}{{ n }}: <span style="color:var(--ink)">{{ v }}</span>{{ ' · ' if not loop.last }}{% endfor %}</div>{% endif %}
+        </div>
+        {% else %}<span class="small muted">Line details not recorded (order received before this feature).</span>
+        {% endfor %}
+      </td>
+      <td><span class="pill {{ 'on' if o.status == 'applied' }}">{{ o.status }}</span></td>
+      <td class="small muted">{{ o.processed_at|when }}</td>
+    </tr>
+    {% else %}
+    <tr><td colspan="4" class="muted">No orders in this period.</td></tr>
+    {% endfor %}
+  </table></div>
+</section>
+{% endblock %}

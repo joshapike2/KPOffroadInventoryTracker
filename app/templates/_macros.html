@@ -1,0 +1,29 @@
+{% macro count(item) -%}
+  {%- set n = item.available -%}
+  {%- if item.parts_based -%}<span class="small muted" title="How many can be made from parts on hand">from parts </span>{%- endif -%}
+  {%- if n < 0 or (item.parts_based and n == 0) -%}<span class="pill neg">{{ n }}</span>
+  {%- elif item.low -%}<span class="pill low">{{ n }}</span>
+  {%- else -%}{{ n }}{%- endif -%}
+{%- endmacro %}
+
+{% macro delta(d) -%}
+  <span class="{{ 'pos' if d > 0 else 'neg-t' }}">{{ '+' if d > 0 }}{{ d }}</span>
+{%- endmacro %}
+
+{% macro moves_table(moves, show_item=true) %}
+<div class="table-wrap"><table>
+  <tr><th>When</th>{% if show_item %}<th>Item</th>{% endif %}<th>Reason</th><th class="num">Change</th><th class="num">After</th><th>Details</th></tr>
+  {% for m in moves %}
+  <tr>
+    <td class="small muted">{{ m.created_at|when }}</td>
+    {% if show_item %}<td><a href="{{ url_for('views.item_detail', item_id=m.item_id) }}">{{ m.item.name }}</a></td>{% endif %}
+    <td><span class="pill">{{ m.reason }}</span></td>
+    <td class="num">{{ delta(m.delta) }}</td>
+    <td class="num">{{ m.balance_after }}</td>
+    <td class="small">{% if m.reference %}{{ m.reference }}{% endif %}{% if m.reference and m.note %} · {% endif %}{{ m.note or '' }}</td>
+  </tr>
+  {% else %}
+  <tr><td colspan="6" class="muted">Nothing yet.</td></tr>
+  {% endfor %}
+</table></div>
+{% endmacro %}

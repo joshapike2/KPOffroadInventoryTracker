@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{% from "_macros.html" import moves_table %}
+{% block title %}Activity{% endblock %}
+{% block content %}
+<h1>Activity</h1>
+<form class="panel row" method="get">
+  <div><label>Reason</label>
+    <select name="reason" onchange="this.form.submit()">
+      <option value="">All</option>
+      {% for r in ['sale','cancel','build','receive','adjust','count','import'] %}
+      <option value="{{ r }}" {{ 'selected' if reason == r }}>{{ r }}</option>
+      {% endfor %}
+    </select></div>
+  <noscript><button>Filter</button></noscript>
+</form>
+<section class="panel">{{ moves_table(moves) }}</section>
+<p class="small muted">Shows the latest 500 changes.</p>
+{% endblock %}

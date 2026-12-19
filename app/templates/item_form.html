@@ -1,0 +1,192 @@
+{% extends "base.html" %}
+{% block title %}{{ 'Edit ' ~ item.name if item.id else 'New ' ~ item.kind }}{% endblock %}
+{% block content %}
+<h1>{{ 'Edit ' ~ item.name if item.id else 'New ' ~ item.kind }}</h1>
+<form method="post" class="panel">
+  <div class="fields">
+    <div><label>Type</label>
+      <select name="kind">
+        <option value="product" {{ 'selected' if item.kind == 'product' }}>Product (sold)</option>
+        <option value="part" {{ 'selected' if item.kind == 'part' }}>Part / material</option>
+      </select></div>
+    <div style="grid-column: span 2"><label>Name</label><input name="name" value="{{ item.name or '' }}" required></div>
+    <div><label>SKU</label><input name="sku" value="{{ item.sku or '' }}"></div>
+    <div><label>Brand</label>
+      <select name="brand_id">
+        <option value="">(None)</option>
+        {% for b in brands %}<option value="{{ b.id }}" {{ 'selected' if item.brand_id == b.id }}>{{ b.name }}{{ '' if b.stocked else ' (drop-ship)' }}</option>{% endfor %}
+      </select></div>
+    <div><label>Fulfilment</label>
+      <select name="stocked">
+        <option value="" {{ 'selected' if item.stocked is none }}>Same as brand{% if item.brand %} ({{ 'stocked' if item.brand.stocked else 'drop-ship' }}){% endif %}</option>
+        <option value="yes" {{ 'selected' if item.stocked == true }}>We stock it</option>
+        <option value="no" {{ 'selected' if item.stocked == false }}>Drop-shipped (ignore orders)</option>
+      </select></div>
+    {% if not item.id %}
+    <div><label>Starting quantity</label><input name="on_hand" type="number" value="0"></div>
+    {% endif %}
+    <div><label>Reorder when at or below</label><input name="reorder_point" type="number" min="0" value="{{ item.reorder_point or 0 }}"></div>
+    <div><label>Unit cost</label><input name="unit_cost" inputmode="decimal" value="{{ '%.2f'|format(item.unit_cost) if item.unit_cost is not none else '' }}"></div>
+    <div><label>Bin / location</label><input name="location" value="{{ item.location or '' }}"></div>
+    <div><label>Supplier</label><input name="supplier" value="{{ item.supplier or '' }}"></div>
+    <div><label>Shopify variant ID</label><input name="shopify_variant_id" value="{{ item.shopify_variant_id or '' }}" placeholder="Set by the Shopify import"></div>
+  </div>
+  <div class="fields" style="margin-top:12px">
+    <div style="grid-column: 1 / -1"><label>Shares stock with</label>
+      <div class="row" id="link-filters" style="margin-bottom:6px">
+        <input type="search" id="lf-q" placeholder="Search name or SKU" style="flex:1 1 200px" aria-label="Search items to share stock with">
+        <select id="lf-kind" aria-label="Filter by type">
+          <option value="">All types</option>
+          <option value="product">Products</option>
+          <option value="part">Parts</option>
+        </select>
+        <select id="lf-brand" aria-label="Filter by brand">
+          <option value="">All brands</option>
+          <option value="none">(No brand)</option>
+          {% for b in brands %}<option value="{{ b.id }}">{{ b.name }}</option>{% endfor %}
+        </select>
+        <span class="small muted" id="lf-count"></span>
+      </div>
+      <input type="hidden" name="share_present" value="1">
+      {% macro share_row(selected_id=none) %}
+      <div class="row share-row" style="margin-bottom:6px">
+        <select name="share_ids" class="share-select" style="flex:1 1 300px" aria-label="Item that shares stock">
+          <option value="">Choose an item…</option>
+          {% for i in link_choices %}
+          <option value="{{ i.id }}" data-kind="{{ i.kind }}" data-brand="{{ i.brand_id or 'none' }}" data-search="{{ (i.name ~ ' ' ~ (i.sku or ''))|lower|trim }}" {{ 'selected' if i.id == selected_id }}>{{ i.name }}{% if i.sku %} ({{ i.sku }}){% endif %}{% if i.brand %} · {{ i.brand.name }}{% endif %} · {{ i.on_hand }} on hand{% if i.stock_source_id and i.stock_source_id != item.stock_root.id %} · shares with {{ i.stock_source.name }}{% elif i.sharers and i.id != item.stock_root.id %} · shared with {{ i.sharers|length }} other(s){% endif %}</option>
+          {% endfor %}
+        </select>
+        <button type="button" class="link danger" onclick="removeShareRow(this)">Remove</button>
+      </div>
+      {% endmacro %}
+      <div id="share-rows">
+        {% for s in shared_with %}{{ share_row(s.id) }}{% endfor %}
+        {% if not shared_with %}{{ share_row() }}{% endif %}
+      </div>
+      <template id="share-template">{{ share_row() }}</template>
+      <button type="button" onclick="addShareRow()">+ Add another item</button>
+    </div>
+    <div id="link-mode" style="grid-column: 1 / -1; display:none"><label>Counts of newly added items</label>
+      <select name="share_add_counts">
+        <option value="0">Ignore them: keep the current count{% if item.id %} ({{ item.stock_root.on_hand }}){% endif %}</option>
+        <option value="1">Add them to the shared count</option>
+      </select></div>
+  </div>
+  <p class="small muted">All of these items share one count. Selling, receiving or building any of them changes it, and every linked Shopify listing shows the same number. Adding an item that already shares stock with others brings its whole group along.</p>
+
+  <p><label style="display:inline-flex; gap:8px; align-items:center; color:inherit">
+    <input type="checkbox" name="made_to_order" value="1" {{ 'checked' if item.made_to_order }}>
+    Made to order: stock comes from parts
+  </label><br><span class="small muted">Available = how many you can make from the parts list with parts on hand. Selling it uses up the parts, and products that share parts update together.</span></p>
+  <div><label>Notes</label><textarea name="notes">{{ item.notes or '' }}</textarea></div>
+
+  {% macro part_row(selected_id=none, qty=1) %}
+  <div class="row bom-row" style="margin-bottom:8px">
+    <select name="bom_component" style="flex:1 1 240px">
+      <option value="">Choose a part…</option>
+      {% for p in part_choices %}
+      <option value="{{ p.id }}" {{ 'selected' if p.id == selected_id }}>{{ p.name }}{% if p.sku %} ({{ p.sku }}){% endif %}{% if p.kind == 'product' %} [product]{% endif %} · {{ p.on_hand }} on hand</option>
+      {% endfor %}
+    </select>
+    <input name="bom_qty" type="number" min="1" value="{{ qty }}" style="width:80px" aria-label="Quantity">
+    <button type="button" class="link danger" onclick="removePartRow(this)">Remove</button>
+  </div>
+  {% endmacro %}
+
+  <section id="bom" style="margin-top:16px">
+    <h2>Parts list</h2>
+    <input type="hidden" name="bom_present" value="1">
+    {% if part_choices %}
+    <p class="small muted">The parts and quantity in one of this product. Building it uses them up, and so does selling it if it's made to order.</p>
+    <div id="bom-rows">
+      {% for line in item.components %}{{ part_row(line.component_id, line.quantity) }}{% endfor %}
+      {% if not item.components %}{{ part_row() }}{% endif %}
+    </div>
+    <template id="bom-template">{{ part_row() }}</template>
+    <button type="button" onclick="addPartRow()">+ Add another part</button>
+    {% else %}
+    <p class="small muted">No parts yet. Create some first (Items → New part), then come back here.</p>
+    {% endif %}
+  </section>
+  <div class="actions">
+    <button class="primary">Save</button>
+    <a class="btn" href="{{ url_for('views.item_detail', item_id=item.id) if item.id else url_for('views.items') }}">Cancel</a>
+  </div>
+</form>
+<script>
+  function addPartRow() {
+    const tpl = document.getElementById('bom-template');
+    document.getElementById('bom-rows').appendChild(tpl.content.cloneNode(true));
+  }
+  function removePartRow(btn) {
+    const rows = document.getElementById('bom-rows');
+    btn.closest('.bom-row').remove();
+    if (!rows.children.length) addPartRow();
+  }
+  // ---- "Shares stock with" list ----
+  const shareRows = document.getElementById('share-rows');
+  const shareTpl = document.getElementById('share-template');
+  // Master copy of every option; each row's dropdown is rebuilt from it, because
+  // some browsers (Safari) ignore hidden <option>s.
+  const allShareOpts = Array.from(shareTpl.content.querySelector('select').options).map(o => o.cloneNode(true));
+  const shareSelects = () => Array.from(shareRows.querySelectorAll('.share-select'));
+  const startShared = new Set(shareSelects().map(s => s.value).filter(Boolean));
+  const lf = { q: document.getElementById('lf-q'), kind: document.getElementById('lf-kind'),
+               brand: document.getElementById('lf-brand'), count: document.getElementById('lf-count') };
+
+  function filterShares() {
+    const words = lf.q.value.toLowerCase().split(/\s+/).filter(Boolean);
+    const kind = lf.kind.value, brand = lf.brand.value;
+    const selects = shareSelects();
+    const chosen = selects.map(s => s.value).filter(Boolean);
+    let shown = 0;
+    allShareOpts.forEach(function (o) {
+      if (o.value && (!kind || o.dataset.kind === kind) && (!brand || o.dataset.brand === brand) &&
+          words.every(w => o.dataset.search.includes(w))) shown++;
+    });
+    selects.forEach(function (sel) {
+      const current = sel.value;
+      sel.innerHTML = '';
+      allShareOpts.forEach(function (o) {
+        const keep = !o.value || o.value === current;
+        const takenElsewhere = o.value && chosen.includes(o.value) && o.value !== current;
+        const ok = o.value && !takenElsewhere &&
+          (!kind || o.dataset.kind === kind) && (!brand || o.dataset.brand === brand) &&
+          words.every(w => o.dataset.search.includes(w));
+        if (keep || ok) sel.appendChild(o.cloneNode(true));
+      });
+      sel.value = current;
+    });
+    const total = allShareOpts.length - 1;
+    lf.count.textContent = shown === total ? total + ' items' : shown + ' of ' + total + ' match';
+    const anyNew = chosen.some(v => !startShared.has(v));
+    document.getElementById('link-mode').style.display = anyNew ? '' : 'none';
+  }
+  function addShareRow() {
+    shareRows.appendChild(shareTpl.content.cloneNode(true));
+    filterShares();
+    const sels = shareSelects();
+    sels[sels.length - 1].focus();
+  }
+  function removeShareRow(btn) {
+    btn.closest('.share-row').remove();
+    if (!shareRows.children.length) shareRows.appendChild(shareTpl.content.cloneNode(true));
+    filterShares();
+  }
+  shareRows.addEventListener('change', filterShares);
+  ['input', 'change'].forEach(ev => [lf.q, lf.kind, lf.brand].forEach(el => el.addEventListener(ev, filterShares)));
+  lf.q.addEventListener('keydown', e => {
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    const empty = shareSelects().find(s => !s.value);
+    (empty || shareSelects()[0]).focus();
+  });
+  filterShares();
+  // The parts list only applies to products.
+  const kindSel = document.querySelector('select[name=kind]');
+  const bom = document.getElementById('bom');
+  function syncKind() { bom.style.display = kindSel.value === 'product' ? '' : 'none'; }
+  kindSel.addEventListener('change', syncKind);
+  syncKind();
+</script>
+{% endblock %}

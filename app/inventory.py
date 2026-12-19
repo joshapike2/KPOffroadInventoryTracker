@@ -1,0 +1,248 @@
+"""Stock-changing operations. Every change goes through change_stock so it is logged."""
+
+from sqlalchemy import func, select, update
+from sqlalchemy.exc import IntegrityError
+
+from .models import Item, Movement, OrderLine, ProcessedOrder, db
+
+
+def change_stock(item, delta, reason, *, order_id=None, reference=None, note=None):
+    """Atomically add `delta` to an item's on-hand count and record the movement.
+
+    Items that share stock are changed together: the count lives on the group's
+    source item, and every linked item mirrors it.
+    """
+    if delta == 0:
+        return None
+    root = item.stock_root
+    if root is not item:
+        note = f"{note} · via {item.name}" if note else f"via {item.name}"
+    new_balance = db.session.execute(
+        update(Item)
+        .where(Item.id == root.id)
+        .values(on_hand=Item.on_hand + delta)
+        .returning(Item.on_hand)
+    ).scalar_one()
+    _mirror(root, new_balance)
+    move = Movement(
+        item_id=root.id,
+        delta=delta,
+        balance_after=new_balance,
+        reason=reason,
+        order_id=order_id,
+        reference=reference,
+        note=note,
+    )
+    db.session.add(move)
+    return move
+
+
+def _mirror(root, balance):
+    db.session.execute(
+        update(Item).where(Item.stock_source_id == root.id).values(on_hand=balance)
+    )
+    db.session.expire(root, ["on_hand"])
+    for sharer in root.sharers:
+        db.session.expire(sharer, ["on_hand"])
+
+
+def set_count(item, counted, note=None):
+    """Record a physical count: set on-hand to exactly `counted`."""
+    return change_stock(item, counted - item.stock_root.on_hand, "count", note=note)
+
+
+def link_stock(items, source, add_counts=False):
+    """Make `items` share `source`'s stock count.
+
+    add_counts=False keeps the source's count (the others' counts are dropped);
+    add_counts=True adds each newly linked item's count to the source.
+    """
+    source = source.stock_root
+    added = 0
+    for item in items:
+        if item.id == source.id or item.stock_source_id == source.id:
+            continue
+        followers = list(item.sharers)
+        if item.stock_source_id is None and add_counts:
+            added += item.on_hand
+        for f in followers:
+            f.stock_source = source
+        item.stock_source = source
+        db.session.add(
+            Movement(
+                item_id=item.id,
+                delta=0,
+                balance_after=item.on_hand,
+                reason="adjust",
+                note=f"Now shares stock with {source.name}",
+            )
+        )
+    db.session.flush()
+    db.session.expire(source, ["sharers"])
+    if added:
+        change_stock(source, added, "adjust", note="Combined counts of linked items")
+    else:
+        _mirror(source, source.on_hand)
+
+
+def unlink_stock(item):
+    """Give a linked item its own count again (starting from the shared count)."""
+    source = item.stock_source
+    if source is None:
+        return
+    item.stock_source = None
+    db.session.flush()
+    db.session.expire(source, ["sharers"])
+    db.session.add(
+        Movement(
+            item_id=item.id,
+            delta=0,
+            balance_after=item.on_hand,
+            reason="adjust",
+            note=f"No longer shares stock with {source.name}",
+        )
+    )
+
+
+def items_changed_by_order(order_id):
+    """Items whose count an order changed (for updating Shopify afterwards)."""
+    moves = db.session.scalars(select(Movement).where(Movement.order_id == str(order_id))).all()
+    return list({m.item_id: m.item for m in moves}.values())
+
+
+def build(item, qty, note=None):
+    """Build `qty` finished units: add them to stock and use up their parts."""
+    for line in item.components:
+        change_stock(
+            line.component,
+            -line.quantity * qty,
+            "build",
+            reference=item.name,
+            note=note or f"Built {qty} x {item.name}",
+        )
+    change_stock(item, qty, "build", note=note)
+
+
+def _deduct_for_sale(item, qty, order_id, order_name):
+    if item.made_to_order and item.components:
+        for line in item.components:
+            change_stock(
+                line.component,
+                -line.quantity * qty,
+                "sale",
+                order_id=order_id,
+                reference=order_name,
+                note=f"{qty} x {item.name} (made to order)",
+            )
+    else:
+        change_stock(item, -qty, "sale", order_id=order_id, reference=order_name)
+
+
+def find_item(variant_id, sku):
+    if variant_id:
+        item = db.session.scalar(select(Item).where(Item.shopify_variant_id == str(variant_id)))
+        if item:
+            return item
+    if sku and sku.strip():
+        return db.session.scalar(
+            select(Item).where(func.lower(Item.sku) == sku.strip().lower())
+        )
+    return None
+
+
+def apply_order(order, source="webhook"):
+    """Deduct stock for a Shopify order. Safe to call more than once for the same order.
+
+    `order` uses the webhook payload shape: id, name, cancelled_at, and
+    line_items with variant_id, sku and quantity.
+    Returns a short status string.
+    """
+    order_id = str(order["id"])
+    name = order.get("name") or order_id
+    if order.get("cancelled_at"):
+        return "skipped (already cancelled)"
+
+    record = ProcessedOrder(shopify_order_id=order_id, order_name=name, source=source)
+    try:
+        with db.session.begin_nested():
+            db.session.add(record)
+    except IntegrityError:
+        return "duplicate"
+
+    applied = 0
+    for line in order.get("line_items", []):
+        item = find_item(line.get("variant_id"), line.get("sku"))
+        qty = int(line.get("quantity") or 0)
+        props = clean_properties(line.get("properties"))
+        record.lines.append(
+            OrderLine(
+                item=item,
+                title=(line.get("name") or line.get("title") or "")[:255],
+                sku=line.get("sku"),
+                variant_id=str(line["variant_id"]) if line.get("variant_id") else None,
+                quantity=qty,
+                properties=props,
+            )
+        )
+        if item is None or not item.tracked or qty <= 0:
+            continue
+        _deduct_for_sale(item, qty, order_id, name)
+        for rule in item.option_rules:
+            value = rule.matches(props)
+            if value is not None:
+                change_stock(
+                    rule.component,
+                    -rule.quantity * qty,
+                    "sale",
+                    order_id=order_id,
+                    reference=name,
+                    note=f"{item.name}: {rule.option_name} = {value}",
+                )
+        applied += 1
+    record.lines_applied = applied
+    db.session.commit()
+    return f"applied {applied} line(s)"
+
+
+def clean_properties(raw):
+    """Line-item properties as [[name, value], ...], minus hidden ones.
+
+    Webhooks send [{"name": .., "value": ..}]; the GraphQL API sends
+    [{"key": .., "value": ..}]. Names starting with "_" are app internals.
+    """
+    out = []
+    for p in raw or []:
+        if isinstance(p, dict):
+            name, value = p.get("name", p.get("key")), p.get("value")
+        else:
+            name, value = p
+        name = str(name or "").strip()
+        if not name or name.startswith("_") or value in (None, ""):
+            continue
+        out.append([name, str(value).strip()])
+    return out
+
+
+def cancel_order(order):
+    """Put back stock that an order took. Safe to call more than once."""
+    order_id = str(order["id"])
+    record = db.session.scalar(
+        select(ProcessedOrder).where(ProcessedOrder.shopify_order_id == order_id).with_for_update()
+    )
+    if record is None or record.status == "cancelled":
+        return "nothing to restock"
+    moves = db.session.scalars(
+        select(Movement).where(Movement.order_id == order_id, Movement.reason == "sale")
+    ).all()
+    for move in moves:
+        change_stock(
+            move.item,
+            -move.delta,
+            "cancel",
+            order_id=order_id,
+            reference=record.order_name,
+            note="Order cancelled",
+        )
+    record.status = "cancelled"
+    db.session.commit()
+    return f"restocked {len(moves)} movement(s)"

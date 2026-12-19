@@ -1,0 +1,66 @@
+{% extends "base.html" %}
+{% from "_macros.html" import count, moves_table %}
+{% block title %}Dashboard{% endblock %}
+{% block content %}
+<h1>Dashboard</h1>
+<div class="stats">
+  <div class="stat"><b>{{ products }}</b><span>Stocked products</span></div>
+  <div class="stat"><b>{{ parts }}</b><span>Parts</span></div>
+  <div class="stat"><b>{{ low|length }}</b><span>At or below reorder point</span></div>
+  <div class="stat"><b>{{ sold_out|length }}</b><span>Products out of stock</span></div>
+  <div class="stat"><b>{{ negative|length }}</b><span>Below zero</span></div>
+  <div class="stat"><b>{{ value|money }}</b><span>Stock value (at cost)</span></div>
+</div>
+
+<div class="grid">
+  <section class="panel">
+    <div class="head"><h2>Needs reordering</h2><a class="small" href="{{ url_for('views.items', show='low') }}">See all</a></div>
+    <div class="table-wrap"><table>
+      <tr><th>Item</th><th class="num">On hand</th><th class="num">Reorder at</th></tr>
+      {% for i in (negative + low)|unique(attribute='id')|list %}
+      {% if loop.index <= 15 %}
+      <tr>
+        <td><a href="{{ url_for('views.item_detail', item_id=i.id) }}">{{ i.name }}</a> <span class="muted small">{{ i.kind }}</span></td>
+        <td class="num">{{ count(i) }}</td><td class="num">{{ i.reorder_point }}</td>
+      </tr>
+      {% endif %}
+      {% else %}
+      <tr><td colspan="3" class="muted">Everything is above its reorder point.</td></tr>
+      {% endfor %}
+    </table></div>
+  </section>
+
+  {% if sold_out %}
+  <section class="panel">
+    <h2>Products out of stock</h2>
+    <div class="table-wrap"><table>
+      <tr><th>Product</th><th>Why</th></tr>
+      {% for i in sold_out[:15] %}
+      <tr>
+        <td><a href="{{ url_for('views.item_detail', item_id=i.id) }}">{{ i.name }}</a></td>
+        <td class="small">{% if i.parts_based %}Short on {% for line in i.limiting_parts %}{{ line.component.name }} ({{ line.component.on_hand }}/{{ line.quantity }}){{ ', ' if not loop.last }}{% endfor %}{% else %}{{ i.on_hand }} on hand{% endif %}</td>
+      </tr>
+      {% endfor %}
+    </table></div>
+    {% if sold_out|length > 15 %}<p class="small muted">and {{ sold_out|length - 15 }} more</p>{% endif %}
+  </section>
+  {% endif %}
+
+  <section class="panel">
+    <div class="head"><h2>Recent Shopify orders</h2><a class="small" href="{{ url_for('views.shopify') }}">Shopify</a></div>
+    <div class="table-wrap"><table>
+      <tr><th>Order</th><th>Status</th><th class="num">Lines</th><th>Received</th></tr>
+      {% for o in orders %}
+      <tr><td>{{ o.order_name }}</td><td><span class="pill {{ 'on' if o.status == 'applied' }}">{{ o.status }}</span></td><td class="num">{{ o.lines_applied }}</td><td class="small muted">{{ o.processed_at|when }}</td></tr>
+      {% else %}
+      <tr><td colspan="4" class="muted">No orders yet.</td></tr>
+      {% endfor %}
+    </table></div>
+  </section>
+</div>
+
+<section class="panel">
+  <div class="head"><h2>Recent activity</h2><a class="small" href="{{ url_for('views.activity') }}">All activity</a></div>
+  {{ moves_table(recent) }}
+</section>
+{% endblock %}

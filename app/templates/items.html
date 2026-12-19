@@ -1,0 +1,88 @@
+{% extends "base.html" %}
+{% from "_macros.html" import count %}
+{% block title %}Items{% endblock %}
+{% block content %}
+<div class="head">
+  <h1>Items</h1>
+  <div class="actions">
+    <a class="btn primary" href="{{ url_for('views.item_new', kind='product') }}">New product</a>
+    <a class="btn" href="{{ url_for('views.item_new', kind='part') }}">New part</a>
+  </div>
+</div>
+
+<form class="panel row" method="get">
+  <div><label>Search</label><input name="q" value="{{ q }}" placeholder="Name or SKU"></div>
+  <div><label>Type</label>
+    <select name="kind">
+      <option value="">All</option>
+      <option value="product" {{ 'selected' if kind == 'product' }}>Products</option>
+      <option value="part" {{ 'selected' if kind == 'part' }}>Parts</option>
+    </select></div>
+  <div><label>Brand</label>
+    <select name="brand">
+      <option value="">All</option>
+      <option value="none" {{ 'selected' if brand_id == 'none' }}>(No brand)</option>
+      {% for b in brands %}<option value="{{ b.id }}" {{ 'selected' if brand_id == b.id|string }}>{{ b.name }}{{ '' if b.stocked else ' (drop-ship)' }}</option>{% endfor %}
+    </select></div>
+  <div><label>Show</label>
+    <select name="show">
+      <option value="">Tracked</option>
+      <option value="low" {{ 'selected' if show == 'low' }}>Needs reordering</option>
+      <option value="dropship" {{ 'selected' if show == 'dropship' }}>Drop-shipped only</option>
+      <option value="all" {{ 'selected' if show == 'all' }}>Everything, including drop-ship</option>
+      <option value="archived" {{ 'selected' if show == 'archived' }}>Archived</option>
+    </select></div>
+  <div><button>Filter</button></div>
+</form>
+
+<form method="post" action="{{ url_for('views.items_bulk') }}" class="panel">
+  <input type="hidden" name="back" value="{{ request.full_path }}">
+  <div class="row" style="margin-bottom:10px">
+    <span class="small muted"><span id="sel-count">0</span> selected · Mark as</span>
+    <select name="action">
+      <option value="stock">We stock it</option>
+      <option value="dropship">Drop-shipped (ignore orders)</option>
+      <option value="brand">Same as brand</option>
+      <option value="link">Sharing one stock count…</option>
+    </select>
+    <button>Apply</button>
+  </div>
+  <div class="table-wrap">
+  <table>
+    <tr><th style="width:1%"><input type="checkbox" id="sel-all" aria-label="Select all"></th><th>Name</th><th>SKU</th><th>Brand</th><th>Type</th><th class="num">On hand</th><th class="num">Reorder at</th><th>Shopify</th></tr>
+    {% for i in items %}
+    <tr>
+      <td><input type="checkbox" class="sel" name="ids" value="{{ i.id }}" aria-label="Select {{ i.name }}"></td>
+      <td><a href="{{ url_for('views.item_detail', item_id=i.id) }}">{{ i.name }}</a>
+        {% if i.made_to_order %}<span class="pill">made to order</span>{% endif %}
+        {% if not i.tracked and not i.archived %}<span class="pill low">drop-ship</span>{% endif %}
+        {% if i.stocked is not none %}<span class="pill" title="Set on this product, not from the brand">own setting</span>{% endif %}
+        {% if i.stock_source %}<span class="pill on" title="Shares stock with {{ i.stock_source.name }}">shared stock → {{ i.stock_source.name }}</span>
+        {% elif i.sharers %}<span class="pill on">shared stock ({{ i.sharers|length + 1 }} items)</span>{% endif %}</td>
+      <td class="small">{{ i.sku or '' }}</td>
+      <td class="small">{{ i.brand.name if i.brand else '' }}</td>
+      <td class="small muted">{{ i.kind }}</td>
+      <td class="num">{{ count(i) }}</td>
+      <td class="num muted">{{ i.reorder_point or '' }}</td>
+      <td>{% if i.shopify_variant_id %}<span class="pill on">linked</span>{% endif %}</td>
+    </tr>
+    {% else %}
+    <tr><td colspan="8" class="muted">No items match. Add one, or import your products from the <a href="{{ url_for('views.shopify') }}">Shopify</a> page.</td></tr>
+    {% endfor %}
+  </table>
+  </div>
+</form>
+<script>
+  const all = document.getElementById('sel-all');
+  const boxes = Array.from(document.querySelectorAll('.sel'));
+  const count = document.getElementById('sel-count');
+  function refresh() {
+    const n = boxes.filter(b => b.checked).length;
+    count.textContent = n;
+    all.checked = n > 0 && n === boxes.length;
+    all.indeterminate = n > 0 && n < boxes.length;
+  }
+  all.addEventListener('change', () => { boxes.forEach(b => b.checked = all.checked); refresh(); });
+  boxes.forEach(b => b.addEventListener('change', refresh));
+</script>
+{% endblock %}
