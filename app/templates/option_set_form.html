@@ -20,6 +20,32 @@
 </div>
 {% endmacro %}
 
+{% macro part_options(selected_id, placeholder) %}
+  <option value="">{{ placeholder }}</option>
+  {% for p in parts %}
+  <option value="{{ p.id }}" data-kind="{{ p.kind }}" data-brand="{{ p.brand_id or 'none' }}" data-search="{{ (p.name ~ ' ' ~ (p.sku or ''))|lower|trim }}" {{ 'selected' if p.id == selected_id }}>{{ p.name }}{% if p.sku %} ({{ p.sku }}){% endif %} · {{ p.on_hand }} on hand</option>
+  {% endfor %}
+{% endmacro %}
+
+{% macro swap_row(name='', value='', replace_id=none, with_id=none, qty=none) %}
+<div class="swap-row panel" style="padding:10px; margin-bottom:8px">
+  <div class="row">
+    <span class="small muted">If</span>
+    <input name="swap_name" list="opt-names" value="{{ name }}" placeholder="Option, e.g. Octagons" style="flex:1 1 150px" aria-label="Swap option name">
+    <span class="small muted">is</span>
+    <input name="swap_value" list="opt-values" value="{{ value }}" placeholder="Choice, e.g. Stainless" style="flex:1 1 150px" aria-label="Swap choice">
+  </div>
+  <div class="row" style="margin-top:6px">
+    <span class="small muted">replace</span>
+    <select name="swap_replace" class="swap-select" style="flex:1 1 200px" aria-label="Part to replace">{{ part_options(replace_id, '(nothing, just add)') }}</select>
+    <span class="small muted">with</span>
+    <select name="swap_with" class="swap-select" style="flex:1 1 200px" aria-label="Part to use instead">{{ part_options(with_id, '(nothing, just remove)') }}</select>
+    <input name="swap_qty" type="number" min="1" value="{{ qty or '' }}" placeholder="same qty" style="width:100px" aria-label="Quantity per unit">
+    <button type="button" class="link danger" onclick="removeSwapRow(this)">Remove</button>
+  </div>
+</div>
+{% endmacro %}
+
 <form method="post" class="panel">
   <div class="fields">
     <div><label for="opt-name">When option</label>
@@ -53,6 +79,14 @@
   </div>
   <template id="set-template">{{ part_row() }}</template>
   <button type="button" onclick="addSetRow()">+ Add part</button>
+
+  <h2 style="margin-top:20px">Swaps (optional)</h2>
+  <p class="small muted">Change the parts above when the customer picks another option, for example "If <i>Octagons</i> is <i>Stainless</i>, replace <i>Mild steel octagon</i> with <i>Stainless octagon</i>". Leave the quantity blank to use the same quantity as the part it replaces. The part being replaced must be in the parts above.</p>
+  <div id="swap-rows">
+    {% for n, v, r, w, q in form.swaps %}{{ swap_row(n, v, r, w, q) }}{% endfor %}
+  </div>
+  <template id="swap-template">{{ swap_row() }}</template>
+  <button type="button" onclick="addSwapRow()">+ Add swap</button>
   {% else %}
   <p class="muted">No parts yet. Create some first (Items → New part).</p>
   {% endif %}
@@ -91,6 +125,19 @@
       });
       sel.value = current;
     });
+    // Swap dropdowns use the same filters (each keeps its own placeholder).
+    document.querySelectorAll('.swap-select').forEach(function (sel) {
+      const current = sel.value;
+      if (!sel.dataset.placeholder) sel.dataset.placeholder = sel.options[0].text;
+      sel.innerHTML = '';
+      const ph = document.createElement('option');
+      ph.value = ''; ph.textContent = sel.dataset.placeholder;
+      sel.appendChild(ph);
+      allOpts.forEach(function (o) {
+        if (o.value && (o.value === current || fits(o))) sel.appendChild(o.cloneNode(true));
+      });
+      sel.value = current;
+    });
     const total = allOpts.length - 1, shown = allOpts.filter(o => o.value && fits(o)).length;
     pf.count.textContent = shown === total ? total + ' items' : shown + ' of ' + total + ' match';
   }
@@ -103,6 +150,16 @@
     btn.closest('.set-row').remove();
     if (!rows.children.length) rows.appendChild(tpl.content.cloneNode(true));
     refresh();
+  }
+  const swapRows = document.getElementById('swap-rows');
+  const swapTpl = document.getElementById('swap-template');
+  function addSwapRow() {
+    swapRows.appendChild(swapTpl.content.cloneNode(true));
+    refresh();
+    swapRows.lastElementChild.querySelector('input').focus();
+  }
+  function removeSwapRow(btn) {
+    btn.closest('.swap-row').remove();
   }
   rows.addEventListener('change', refresh);
   ['input', 'change'].forEach(ev => [pf.q, pf.kind, pf.brand].forEach(el => el.addEventListener(ev, refresh)));

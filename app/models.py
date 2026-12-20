@@ -247,18 +247,58 @@ class OptionSet(db.Model):
         cascade="all, delete-orphan",
         order_by="OptionSetPart.id",
     )
+    swaps = db.relationship(
+        "OptionSetSwap",
+        back_populates="option_set",
+        cascade="all, delete-orphan",
+        order_by="OptionSetSwap.id",
+    )
 
     @property
     def label(self):
-        value = "any value" if self.option_value == "*" else self.option_value
-        return f"{self.option_name}: {value}"
+        return option_label(self.option_name, self.option_value)
+
+    def effective_parts(self, properties=None, only=None):
+        """The parts to use, as [(component, qty)], after applying swaps.
+
+        Applies the swaps whose option matches `properties`, or exactly the
+        swaps in `only`. Returns (parts, swaps_applied).
+        """
+        parts = {p.component_id: [p.component, p.quantity] for p in self.parts}
+        if only is not None:
+            candidates = only
+        else:
+            candidates = [s for s in self.swaps if s.matches(properties or [])]
+        applied = []
+        for swap in candidates:
+            replaced_qty = None
+            if swap.replace_id:
+                if swap.replace_id not in parts:
+                    continue  # that part isn't in this sub-variation (any more)
+                replaced_qty = parts.pop(swap.replace_id)[1]
+            if swap.with_id:
+                n = swap.quantity or replaced_qty or 1
+                if swap.with_id in parts:
+                    parts[swap.with_id][1] += n
+                else:
+                    parts[swap.with_id] = [swap.with_component, n]
+            applied.append(swap)
+        return [(c, q) for c, q in parts.values()], applied
+
+    @staticmethod
+    def _can_make(parts):
+        if not parts:
+            return 0
+        return max(0, min(max(0, c.on_hand) // q for c, q in parts))
 
     @property
     def available(self):
         """How many of this sub-variation the parts on hand can make."""
-        if not self.parts:
-            return 0
-        return max(0, min(max(0, p.component.on_hand) // p.quantity for p in self.parts))
+        return self._can_make([(p.component, p.quantity) for p in self.parts])
+
+    def available_with(self, swap):
+        """How many could be made with this one swap applied."""
+        return self._can_make(self.effective_parts(only=[swap])[0])
 
     @property
     def limiting_parts(self):
@@ -273,19 +313,63 @@ class OptionSet(db.Model):
 
     def matches(self, properties):
         """Return the matching property value, or None."""
-        want_name = self.option_name.strip().lower()
-        want_value = self.option_value.strip().lower()
-        for name, value in properties:
-            if str(name).strip().lower() != want_name:
-                continue
-            value = str(value).strip()
-            if want_value == "*" and value:
-                return value
-            # Checkbox-style options can hold several comma-separated choices.
-            choices = {value.lower()} | {v.strip().lower() for v in value.split(",")}
-            if want_value in choices:
-                return value
-        return None
+        return option_matches(self.option_name, self.option_value, properties)
+
+
+def option_label(name, value):
+    return f"{name}: {'any value' if value == '*' else value}"
+
+
+def option_matches(option_name, option_value, properties):
+    """The customer's value if `properties` has option_name = option_value
+    (case-insensitive; '*' matches any value), else None."""
+    want_name = option_name.strip().lower()
+    want_value = option_value.strip().lower()
+    for name, value in properties:
+        if str(name).strip().lower() != want_name:
+            continue
+        value = str(value).strip()
+        if want_value == "*" and value:
+            return value
+        # Checkbox-style options can hold several comma-separated choices.
+        choices = {value.lower()} | {v.strip().lower() for v in value.split(",")}
+        if want_value in choices:
+            return value
+    return None
+
+
+class OptionSetSwap(db.Model):
+    """Within a sub-variation: if another option is chosen, replace one part
+    with another (or just add / just remove a part)."""
+
+    id = db.Column(db.Integer, primary_key=True)
+    option_set_id = db.Column(db.Integer, db.ForeignKey("option_set.id"), nullable=False, index=True)
+    option_name = db.Column(db.String(255), nullable=False)
+    option_value = db.Column(db.String(255), nullable=False)
+    replace_id = db.Column(db.Integer, db.ForeignKey("item.id"))  # None = just add
+    with_id = db.Column(db.Integer, db.ForeignKey("item.id"))  # None = just remove
+    quantity = db.Column(db.Integer)  # None = same as the part it replaces (or 1)
+
+    option_set = db.relationship("OptionSet", back_populates="swaps")
+    replace_component = db.relationship("Item", foreign_keys=[replace_id])
+    with_component = db.relationship("Item", foreign_keys=[with_id])
+
+    @property
+    def label(self):
+        return option_label(self.option_name, self.option_value)
+
+    @property
+    def describe(self):
+        qty = f"{self.quantity} × " if self.quantity else ""
+        if self.replace_id and self.with_id:
+            same = "" if self.quantity else " (same qty)"
+            return f"replace {self.replace_component.name} with {qty}{self.with_component.name}{same}"
+        if self.with_id:
+            return f"add {qty or '1 × '}{self.with_component.name}"
+        return f"remove {self.replace_component.name}"
+
+    def matches(self, properties):
+        return option_matches(self.option_name, self.option_value, properties)
 
 
 class OptionSetPart(db.Model):

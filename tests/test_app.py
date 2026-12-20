@@ -366,6 +366,64 @@ def test_sub_variation_form(app, client):
     assert kit.option_sets == []
 
 
+def test_swaps_change_a_sub_variations_parts(app, client):
+    from app.models import OptionSetSwap, OrderLine
+
+    kit = make("Alignment Kit", 0, shopify_variant_id="600")
+    mild = make("Mild Steel Octagon", 10, kind="part")
+    stainless = make("Stainless Octagon", 3, kind="part")
+    bracket = make("5G4R Bracket", 20, kind="part")
+    tool = make("Alignment Tool", 5, kind="part")
+    s = sub_variation(kit, "Vehicle", "5th Gen 4Runner", (bracket, 1), (mild, 2))
+
+    # Set up through the form: a replace swap (same qty) and an add-only swap.
+    resp = client.post(f"/items/{kit.id}/sub-variations/{s.id}", data={
+        "option_name": "Vehicle", "option_value": "5th Gen 4Runner",
+        "set_component": [str(bracket.id), str(mild.id)], "set_qty": ["1", "2"],
+        "swap_name": ["Octagons", "Add-ons", ""], "swap_value": ["Stainless", "Alignment Tool", ""],
+        "swap_replace": [str(mild.id), "", ""], "swap_with": [str(stainless.id), str(tool.id), ""],
+        "swap_qty": ["", "", ""]})
+    assert resp.status_code == 302
+    db.session.expire_all()
+    assert [(w.option_name, w.replace_id, w.with_id, w.quantity) for w in s.swaps] == [
+        ("Octagons", mild.id, stainless.id, None), ("Add-ons", None, tool.id, None)]
+    # Normal: 10 mild / 2 = 5. With stainless: 3 / 2 = 1.
+    octo = s.swaps[0]
+    assert (s.available, s.available_with(octo)) == (5, 1)
+    page = client.get(f"/items/{kit.id}").data
+    assert b"replace Mild Steel Octagon with Stainless Octagon (same qty)" in page and b"1 available" in page
+
+    # An order choosing stainless octagons uses stainless instead of mild steel.
+    apply_order({"id": 1000, "name": "#2000", "line_items": [{"variant_id": 600, "quantity": 1, "properties": [
+        {"name": "Vehicle", "value": "5th Gen 4Runner"}, {"name": "Octagons", "value": "Stainless"}]}]})
+    db.session.expire_all()
+    assert (bracket.on_hand, mild.on_hand, stainless.on_hand, tool.on_hand) == (19, 10, 1, 5)
+    assert db.session.query(OrderLine).one().option_match == "Vehicle: 5th Gen 4Runner + Octagons: Stainless"
+
+    # Without that option the default parts are used; the add-on adds the tool.
+    apply_order({"id": 1001, "name": "#2001", "line_items": [{"variant_id": 600, "quantity": 2, "properties": [
+        {"name": "Vehicle", "value": "5th Gen 4Runner"}, {"name": "Add-ons", "value": "Alignment Tool, Decal"}]}]})
+    db.session.expire_all()
+    assert (bracket.on_hand, mild.on_hand, stainless.on_hand, tool.on_hand) == (17, 6, 1, 3)
+
+    # Explicit quantity, and remove-only.
+    s.swaps.append(OptionSetSwap(option_name="Hardware", option_value="None", replace_component=bracket))
+    db.session.commit()
+    parts, applied = s.effective_parts([["Hardware", "none"], ["Octagons", "stainless"]])
+    assert sorted((c.name, q) for c, q in parts) == [("Stainless Octagon", 2)]
+    assert len(applied) == 2
+
+    # Validation: the replaced part must be in the sub-variation's parts.
+    resp = client.post(f"/items/{kit.id}/sub-variations/{s.id}", data={
+        "option_name": "Vehicle", "option_value": "5th Gen 4Runner",
+        "set_component": [str(bracket.id)], "set_qty": ["1"],
+        "swap_name": ["Octagons"], "swap_value": ["Stainless"],
+        "swap_replace": [str(mild.id)], "swap_with": [str(stainless.id)], "swap_qty": ["2"]})
+    assert b"must be in this sub-variation" in resp.data and b"Octagons" in resp.data
+    db.session.expire_all()
+    assert len(s.swaps) == 3  # unchanged
+
+
 def test_linked_items_share_sub_variations(app, client):
     from app.inventory import link_stock, unlink_stock
 
@@ -397,12 +455,19 @@ def test_linked_items_share_sub_variations(app, client):
     assert [(p.component.name, p.quantity) for p in black.parts] == [("Nut", 2)]
     assert b"Shared by all linked items" in client.get(f"/items/{b.id}").data
 
-    # Unlinking gives the item its own copy.
+    # Unlinking gives the item its own copy, swaps included.
+    from app.models import OptionSetSwap
+
+    black.swaps.append(OptionSetSwap(option_name="Hardware", option_value="Stainless", replace_component=nut,
+                                     with_component=plate, quantity=1))
+    db.session.commit()
     unlink_stock(b)
     db.session.commit()
     db.session.expire_all()
     assert {s.option_value for s in b.sub_variations} == {"Raw", "Black"}
     assert {s.id for s in b.sub_variations}.isdisjoint({s.id for s in a.sub_variations})
+    b_black = next(s for s in b.sub_variations if s.option_value == "Black")
+    assert [(w.option_value, w.replace_id, w.with_id) for w in b_black.swaps] == [("Stainless", nut.id, plate.id)]
 
 
 def test_old_option_rules_become_sub_variations(tmp_path):

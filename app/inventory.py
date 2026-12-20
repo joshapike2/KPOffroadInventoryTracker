@@ -3,7 +3,16 @@
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 
-from .models import Item, Movement, OptionSet, OptionSetPart, OrderLine, ProcessedOrder, db
+from .models import (
+    Item,
+    Movement,
+    OptionSet,
+    OptionSetPart,
+    OptionSetSwap,
+    OrderLine,
+    ProcessedOrder,
+    db,
+)
 
 
 def change_stock(item, delta, reason, *, order_id=None, reference=None, note=None):
@@ -106,6 +115,16 @@ def _copy_option_sets(source, item):
                 option_name=s.option_name,
                 option_value=s.option_value,
                 parts=[OptionSetPart(component=p.component, quantity=p.quantity) for p in s.parts],
+                swaps=[
+                    OptionSetSwap(
+                        option_name=w.option_name,
+                        option_value=w.option_value,
+                        replace_component=w.replace_component,
+                        with_component=w.with_component,
+                        quantity=w.quantity,
+                    )
+                    for w in s.swaps
+                ],
             )
         )
 
@@ -217,17 +236,21 @@ def apply_order(order, source="webhook"):
         if item.has_sub_variations:
             # Stock comes only from the matching sub-variations' parts.
             matched = [s for s in item.sub_variations if s.matches(props) is not None]
+            labels = []
             for option_set in matched:
-                for part in option_set.parts:
+                parts, swaps = option_set.effective_parts(props)
+                label = option_set.label + "".join(f" + {s.label}" for s in swaps)
+                labels.append(label)
+                for component, per_unit in parts:
                     change_stock(
-                        part.component,
-                        -part.quantity * qty,
+                        component,
+                        -per_unit * qty,
                         "sale",
                         order_id=order_id,
                         reference=name,
-                        note=f"{qty} x {item.name} ({option_set.label})",
+                        note=f"{qty} x {item.name} ({label})",
                     )
-            record.lines[-1].option_match = "; ".join(s.label for s in matched)[:500]
+            record.lines[-1].option_match = "; ".join(labels)[:500]
         else:
             _deduct_for_sale(item, qty, order_id, name)
         applied += 1

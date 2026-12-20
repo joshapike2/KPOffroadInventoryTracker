@@ -22,7 +22,9 @@ from .models import (
     Movement,
     OptionSet,
     OptionSetPart,
+    OptionSetSwap,
     OrderLine,
+    option_label,
     ProcessedOrder,
     Setting,
     db,
@@ -634,6 +636,38 @@ def _seen_options(item):
     return sorted(names), sorted(values)
 
 
+def _raw_swap_rows(form):
+    """Swap rows as typed: [(name, value, replace_id, with_id, qty)]."""
+    out = []
+    for name, value, rep, wth, qty in zip(
+        form.getlist("swap_name"), form.getlist("swap_value"), form.getlist("swap_replace"),
+        form.getlist("swap_with"), form.getlist("swap_qty"),
+    ):
+        out.append((name.strip(), value.strip(), _int(rep, None), _int(wth, None), _int(qty, None)))
+    return out
+
+
+def _parse_swaps(form, wanted_parts):
+    """Validated swap rows (blank rows skipped) and an error message or None."""
+    rows = []
+    for name, value, rep, wth, qty in _raw_swap_rows(form):
+        if not (name or value or rep or wth):
+            continue
+        what = f"the swap for {option_label(name or '?', value or '?')}"
+        if not name or not value:
+            return [], f"Enter both the option and the choice for every swap ({what})."
+        if not rep and not wth:
+            return [], f"Choose a part to replace or a part to use for {what}."
+        if rep and rep not in wanted_parts:
+            return [], f"For {what}, the part it replaces must be in this sub-variation's parts."
+        if rep and rep == wth:
+            return [], f"For {what}, the replacement is the same part."
+        if qty is not None and qty < 1:
+            qty = None
+        rows.append((name, value, rep, wth, qty))
+    return rows, None
+
+
 def _option_set_form(item, option_set):
     """Shared by new and edit. Returns a response."""
     root = item.stock_root
@@ -659,6 +693,7 @@ def _option_set_form(item, option_set):
              and (s.option_name.strip().lower(), s.option_value.strip().lower()) == key),
             None,
         )
+        swap_rows, swap_error = _parse_swaps(request.form, wanted)
         error = None
         if not name:
             error = "Enter the option name exactly as it appears on orders (e.g. Vehicle)."
@@ -666,6 +701,8 @@ def _option_set_form(item, option_set):
             error = "Add at least one part."
         elif clash:
             error = f"There's already a sub-variation for {clash.label}."
+        else:
+            error = swap_error
         if error:
             flash(error, "error")
         else:
@@ -684,18 +721,36 @@ def _option_set_form(item, option_set):
                 component = db.session.get(Item, cid)
                 if component:
                     option_set.parts.append(OptionSetPart(component=component, quantity=qty))
+            for old in list(option_set.swaps):
+                option_set.swaps.remove(old)
+                db.session.delete(old)
+            for sname, svalue, replace_id, with_id, sqty in swap_rows:
+                option_set.swaps.append(
+                    OptionSetSwap(
+                        option_name=sname,
+                        option_value=svalue,
+                        replace_component=db.session.get(Item, replace_id) if replace_id else None,
+                        with_component=db.session.get(Item, with_id) if with_id else None,
+                        quantity=sqty,
+                    )
+                )
             db.session.commit()
             flash(f"Saved sub-variation {option_set.label}.", "ok")
             return redirect(url_for("views.item_detail", item_id=item.id) + "#options")
         # Re-show what was typed.
         rows = zip(request.form.getlist("set_component"), request.form.getlist("set_qty"))
         form = {"option_name": name, "option_value": value,
-                "rows": [(_int(c, None), _int(q, 1)) for c, q in rows]}
+                "rows": [(_int(c, None), _int(q, 1)) for c, q in rows],
+                "swaps": _raw_swap_rows(request.form)}
     else:
         form = {
             "option_name": option_set.option_name if option_set else "",
             "option_value": option_set.option_value if option_set else "",
             "rows": [(p.component_id, p.quantity) for p in option_set.parts] if option_set else [],
+            "swaps": [
+                (w.option_name, w.option_value, w.replace_id, w.with_id, w.quantity)
+                for w in option_set.swaps
+            ] if option_set else [],
         }
     seen_names, seen_values = _seen_options(item)
     return render_template(
