@@ -20,7 +20,8 @@ from .models import (
     Brand,
     Item,
     Movement,
-    OptionRule,
+    OptionSet,
+    OptionSetPart,
     OrderLine,
     ProcessedOrder,
     Setting,
@@ -103,10 +104,17 @@ def dashboard():
     items = db.session.scalars(_tracked_items_query()).all()
     low = sorted((i for i in items if i.low), key=lambda i: i.on_hand - i.reorder_point)
     negative = [i for i in items if i.on_hand < 0]
-    sold_out = sorted(
-        (i for i in items if i.kind == "product" and not i.stock_source_id and i.available <= 0),
-        key=lambda i: i.name.lower(),
-    )
+    # (product, sub-variation or None, parts to blame or None), one row per thing out of stock.
+    sold_out = []
+    for i in sorted(items, key=lambda i: i.name.lower()):
+        if i.kind != "product" or i.stock_source_id:
+            continue
+        if i.has_sub_variations:
+            for s in i.sub_variations_out:
+                sold_out.append((i, s, [(p.component, p.quantity) for p in s.limiting_parts]))
+        elif i.available <= 0:
+            blame = [(l.component, l.quantity) for l in i.limiting_parts] if i.parts_based else None
+            sold_out.append((i, None, blame))
     value = sum((i.unit_cost or 0) * max(i.on_hand, 0) for i in items if not i.stock_source_id)
     recent = db.session.scalars(
         select(Movement).order_by(Movement.id.desc()).limit(12)
@@ -322,32 +330,31 @@ def item_detail(item_id):
         .order_by(Movement.id.desc())
         .limit(100)
     ).all()
-    used_in = db.session.scalars(select(BomLine).where(BomLine.component_id == item.id)).all()
-    candidates, all_parts, option_totals, seen = [], [], [], {}
+    group_ids = [i.id for i in item.stock_group]
+    used_in = db.session.scalars(select(BomLine).where(BomLine.component_id.in_(group_ids))).all()
+    used_in_sets = db.session.scalars(
+        select(OptionSetPart).where(OptionSetPart.component_id.in_(group_ids))
+    ).all()
+    candidates, option_totals = [], []
     if item.kind == "product":
-        all_parts = [
+        taken = {line.component_id for line in item.components} | {item.id}
+        candidates = [
             i
             for i in db.session.scalars(
                 select(Item).where(Item.archived.is_(False)).order_by(Item.kind, Item.name)
             )
-            if i.id != item.id
+            if i.id not in taken
         ]
-        taken = {line.component_id for line in item.components}
-        candidates = [i for i in all_parts if i.id not in taken]
-        lines = _lines_since(365, item_id=item.id)
+        lines = [l for gid in group_ids for l in _lines_since(365, item_id=gid)]
         option_totals = _option_totals(lines)
-        for _p, name, value, _u, _o in option_totals:
-            seen.setdefault(name, set()).add(value)
     return render_template(
         "item_detail.html",
         item=item,
         history=history,
         used_in=used_in,
+        used_in_sets=used_in_sets,
         candidates=candidates,
-        all_parts=all_parts,
         option_totals=option_totals,
-        seen_names=sorted(seen),
-        seen_values=sorted({v for vals in seen.values() for v in vals}),
     )
 
 
@@ -598,12 +605,14 @@ def orders_csv():
                 names.append(name)
     buf = io.StringIO()
     out = csv.writer(buf)
-    out.writerow(["Order", "Date (UTC)", "Status", "Product", "SKU", "Qty", "Tracked item"] + names)
+    out.writerow(["Order", "Date (UTC)", "Status", "Product", "SKU", "Qty", "Tracked item", "Sub-variation"] + names)
     for line, order in rows:
         props = dict(line.properties)
+        match = line.option_match
         out.writerow(
             [order.order_name, order.processed_at.strftime("%Y-%m-%d %H:%M"), order.status,
-             line.title, line.sku or "", line.quantity, line.item.name if line.item else ""]
+             line.title, line.sku or "", line.quantity, line.item.name if line.item else "",
+             "(none matched)" if match == "" else (match or "")]
             + [props.get(n, "") for n in names]
         )
     return current_app.response_class(
@@ -613,32 +622,118 @@ def orders_csv():
     )
 
 
-@bp.post("/items/<int:item_id>/options")
-def option_rule_add(item_id):
-    item = db.get_or_404(Item, item_id)
-    component = db.get_or_404(Item, _int(request.form.get("component_id")))
-    name = request.form.get("option_name", "").strip()
-    value = request.form.get("option_value", "").strip() or "*"
-    qty = max(1, _int(request.form.get("quantity"), 1))
-    if not name:
-        flash("Enter the option name exactly as it appears on orders.", "error")
-    elif component.id == item.id:
-        flash("A product can't use itself as an option part.", "error")
-    else:
-        item.option_rules.append(
-            OptionRule(option_name=name, option_value=value, component=component, quantity=qty)
+def _seen_options(item):
+    """Option names and choices customers have picked for this product's group."""
+    ids = [i.id for i in item.stock_group]
+    lines = db.session.scalars(select(OrderLine).where(OrderLine.item_id.in_(ids))).all()
+    names, values = set(), set()
+    for line in lines:
+        for n, v in line.properties:
+            names.add(n)
+            values.add(v)
+    return sorted(names), sorted(values)
+
+
+def _option_set_form(item, option_set):
+    """Shared by new and edit. Returns a response."""
+    root = item.stock_root
+    parts = [
+        i
+        for i in db.session.scalars(
+            select(Item).where(Item.archived.is_(False)).order_by(Item.kind, Item.name)
         )
-        db.session.commit()
-        flash(f"Added: {name} = {value} uses {qty} × {component.name}.", "ok")
-    return redirect(url_for("views.item_detail", item_id=item_id) + "#options")
+        if i.id not in {g.id for g in item.stock_group}
+    ]
+    if request.method == "POST":
+        name = request.form.get("option_name", "").strip()
+        value = request.form.get("option_value", "").strip()
+        wanted = {}
+        for cid, qty in zip(request.form.getlist("set_component"), request.form.getlist("set_qty")):
+            cid, qty = _int(cid, None), _int(qty, 0)
+            if cid and qty > 0:
+                wanted[cid] = wanted.get(cid, 0) + qty
+        key = (name.lower(), (value or "*").lower())
+        clash = next(
+            (s for s in root.option_sets
+             if s is not option_set
+             and (s.option_name.strip().lower(), s.option_value.strip().lower()) == key),
+            None,
+        )
+        error = None
+        if not name:
+            error = "Enter the option name exactly as it appears on orders (e.g. Vehicle)."
+        elif not wanted:
+            error = "Add at least one part."
+        elif clash:
+            error = f"There's already a sub-variation for {clash.label}."
+        if error:
+            flash(error, "error")
+        else:
+            if option_set is None:
+                option_set = OptionSet(product=root)
+                db.session.add(option_set)
+            option_set.option_name = name
+            option_set.option_value = value or "*"
+            for p in list(option_set.parts):
+                if p.component_id in wanted:
+                    p.quantity = wanted.pop(p.component_id)
+                else:
+                    option_set.parts.remove(p)
+                    db.session.delete(p)
+            for cid, qty in wanted.items():
+                component = db.session.get(Item, cid)
+                if component:
+                    option_set.parts.append(OptionSetPart(component=component, quantity=qty))
+            db.session.commit()
+            flash(f"Saved sub-variation {option_set.label}.", "ok")
+            return redirect(url_for("views.item_detail", item_id=item.id) + "#options")
+        # Re-show what was typed.
+        rows = zip(request.form.getlist("set_component"), request.form.getlist("set_qty"))
+        form = {"option_name": name, "option_value": value,
+                "rows": [(_int(c, None), _int(q, 1)) for c, q in rows]}
+    else:
+        form = {
+            "option_name": option_set.option_name if option_set else "",
+            "option_value": option_set.option_value if option_set else "",
+            "rows": [(p.component_id, p.quantity) for p in option_set.parts] if option_set else [],
+        }
+    seen_names, seen_values = _seen_options(item)
+    return render_template(
+        "option_set_form.html",
+        item=item,
+        option_set=option_set,
+        form=form,
+        parts=parts,
+        brands=db.session.scalars(select(Brand).order_by(Brand.name)).all(),
+        seen_names=seen_names,
+        seen_values=seen_values,
+    )
 
 
-@bp.post("/items/<int:item_id>/options/<int:rule_id>/delete")
-def option_rule_delete(item_id, rule_id):
-    rule = db.get_or_404(OptionRule, rule_id)
-    if rule.product_id == item_id:
-        db.session.delete(rule)
+@bp.route("/items/<int:item_id>/sub-variations/new", methods=["GET", "POST"])
+def option_set_new(item_id):
+    item = db.get_or_404(Item, item_id)
+    return _option_set_form(item, None)
+
+
+@bp.route("/items/<int:item_id>/sub-variations/<int:set_id>", methods=["GET", "POST"])
+def option_set_edit(item_id, set_id):
+    item = db.get_or_404(Item, item_id)
+    option_set = db.get_or_404(OptionSet, set_id)
+    if option_set.product_id != item.stock_root.id:
+        return redirect(url_for("views.item_detail", item_id=item_id))
+    return _option_set_form(item, option_set)
+
+
+@bp.post("/items/<int:item_id>/sub-variations/<int:set_id>/delete")
+def option_set_delete(item_id, set_id):
+    item = db.get_or_404(Item, item_id)
+    option_set = db.get_or_404(OptionSet, set_id)
+    if option_set.product_id == item.stock_root.id:
+        label = option_set.label
+        db.session.delete(option_set)
         db.session.commit()
+        flash(f"Removed sub-variation {label}.", "ok")
     return redirect(url_for("views.item_detail", item_id=item_id) + "#options")
 
 

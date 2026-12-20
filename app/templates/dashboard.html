@@ -7,7 +7,7 @@
   <div class="stat"><b>{{ products }}</b><span>Stocked products</span></div>
   <div class="stat"><b>{{ parts }}</b><span>Parts</span></div>
   <div class="stat"><b>{{ low|length }}</b><span>At or below reorder point</span></div>
-  <div class="stat"><b>{{ sold_out|length }}</b><span>Products out of stock</span></div>
+  <div class="stat"><b>{{ sold_out|length }}</b><span>Out of stock (products and sub-variations)</span></div>
   <div class="stat"><b>{{ negative|length }}</b><span>Below zero</span></div>
   <div class="stat"><b>{{ value|money }}</b><span>Stock value (at cost)</span></div>
 </div>
@@ -32,13 +32,13 @@
 
   {% if sold_out %}
   <section class="panel">
-    <h2>Products out of stock</h2>
+    <h2>Out of stock</h2>
     <div class="table-wrap"><table>
       <tr><th>Product</th><th>Why</th></tr>
-      {% for i in sold_out[:15] %}
+      {% for i, sub, short in sold_out[:15] %}
       <tr>
-        <td><a href="{{ url_for('views.item_detail', item_id=i.id) }}">{{ i.name }}</a></td>
-        <td class="small">{% if i.parts_based %}Short on {% for line in i.limiting_parts %}{{ line.component.name }} ({{ line.component.on_hand }}/{{ line.quantity }}){{ ', ' if not loop.last }}{% endfor %}{% else %}{{ i.on_hand }} on hand{% endif %}</td>
+        <td><a href="{{ url_for('views.item_detail', item_id=i.id) }}{{ '#options' if sub }}">{{ i.name }}</a>{% if sub %}<div class="small muted">{{ sub.label }}</div>{% endif %}</td>
+        <td class="small">{% if short %}Short on {% for comp, qty in short %}{{ comp.name }} ({{ comp.on_hand }}/{{ qty }}){{ ', ' if not loop.last }}{% endfor %}{% else %}{{ i.on_hand }} on hand{% endif %}</td>
       </tr>
       {% endfor %}
     </table></div>

@@ -95,8 +95,13 @@
 
   <section id="bom" style="margin-top:16px">
     <h2>Parts list</h2>
+    {% if item.id and item.has_sub_variations %}
+    <p class="small muted">This product uses <a href="{{ url_for('views.item_detail', item_id=item.id) }}#options">sub-variations</a>, so each sub-variation has its own parts and there's no general parts list.</p>
+    {% else %}
     <input type="hidden" name="bom_present" value="1">
-    {% if part_choices %}
+    {% endif %}
+    {% if item.id and item.has_sub_variations %}
+    {% elif part_choices %}
     <p class="small muted">The parts and quantity in one of this product. Building it uses them up, and so does selling it if it's made to order.</p>
     <div id="bom-rows">
       {% for line in item.components %}{{ part_row(line.component_id, line.quantity) }}{% endfor %}

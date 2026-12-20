@@ -31,7 +31,12 @@
 <div class="grid">
   <section class="panel">
     <h2>Stock{% if item.stock_source or item.sharers %} <span class="pill on">shared</span>{% endif %}</h2>
-    {% if item.parts_based %}
+    {% if item.has_sub_variations %}
+    {% set subs = item.sub_variations %}
+    <div class="big-count">{{ subs|length - item.sub_variations_out|length }}<span class="muted" style="font-size:1.2rem"> / {{ subs|length }}</span></div>
+    <p class="small muted">sub-variations in stock{% if item.reorder_point %} · alert when any is at {{ item.reorder_point }} or less{% if item.low %} · <b style="color:var(--warn)">some running low</b>{% endif %}{% endif %}</p>
+    <p class="small muted">Stock comes from each sub-variation's parts (see below). Selling it uses up the parts for the option the customer chose, so restock the parts rather than the product. This is tracked only here and isn't sent to Shopify.</p>
+    {% elif item.parts_based %}
     <div class="big-count {{ 'neg-t' if item.available <= 0 }}">{{ item.available }}</div>
     <p class="small muted">available, worked out from parts on hand{% if item.reorder_point %} · alert at {{ item.reorder_point }}{% if item.low %} · <b style="color:var(--warn)">running low</b>{% endif %}{% endif %}</p>
     {% if item.limiting_parts %}
@@ -60,7 +65,7 @@
     {% endif %}
   </section>
 
-  {% if item.kind == 'product' %}
+  {% if item.kind == 'product' and not item.has_sub_variations %}
   <section class="panel">
     <h2>Parts list</h2>
     <p class="small muted">{% if item.made_to_order %}When this sells, these parts are used up.{% else %}When you build this, these parts are used up. Sales take from finished stock.{% endif %}</p>
@@ -92,58 +97,59 @@
   </section>
   {% endif %}
 
-  {% if item.kind == 'product' %}
-  <section class="panel" id="options">
-    <h2>Option parts</h2>
-    <p class="small muted">For options set up in Infinite Options. When this sells with a chosen option, these parts are used up too. Use <code>*</code> as the choice to match any value.</p>
-    <div class="table-wrap"><table>
-      <tr><th>When option</th><th>is</th><th>Use</th><th class="num">Qty each</th><th></th></tr>
-      {% for r in item.option_rules %}
-      <tr>
-        <td class="small">{{ r.option_name }}</td>
-        <td>{{ 'any value' if r.option_value == '*' else r.option_value }}</td>
-        <td><a href="{{ url_for('views.item_detail', item_id=r.component_id) }}">{{ r.component.name }}</a> <span class="muted small">({{ r.component.on_hand }} on hand)</span></td>
-        <td class="num">{{ r.quantity }}</td>
-        <td class="num"><form class="inline" method="post" action="{{ url_for('views.option_rule_delete', item_id=item.id, rule_id=r.id) }}"><button class="link danger small">Remove</button></form></td>
-      </tr>
-      {% else %}
-      <tr><td colspan="5" class="muted">No option parts yet.</td></tr>
-      {% endfor %}
-    </table></div>
-    {% if all_parts %}
-    <form method="post" action="{{ url_for('views.option_rule_add', item_id=item.id) }}" class="row" style="margin-top:10px">
-      <div style="flex:1 1 140px"><label>Option name</label><input name="option_name" list="opt-names" required style="width:100%" placeholder="e.g. Vehicle"></div>
-      <div style="flex:1 1 140px"><label>Choice</label><input name="option_value" list="opt-values" required style="width:100%" placeholder="e.g. 5th Gen 4Runner"></div>
-      <div style="flex:1 1 200px"><label>Uses part</label>
-        <select name="component_id" style="width:100%">
-          {% for c in all_parts %}<option value="{{ c.id }}">{{ c.name }}{% if c.sku %} ({{ c.sku }}){% endif %}</option>{% endfor %}
-        </select></div>
-      <div><label>Qty each</label><input name="quantity" type="number" min="1" value="1" style="width:80px"></div>
-      <div><button>Add</button></div>
-      <datalist id="opt-names">{% for n in seen_names %}<option value="{{ n }}">{% endfor %}</datalist>
-      <datalist id="opt-values">{% for v in seen_values %}<option value="{{ v }}">{% endfor %}</datalist>
-    </form>
-    {% endif %}
-    {% if option_totals %}
-    <details style="margin-top:12px"><summary>Options customers chose (last 12 months)</summary>
-      <div class="table-wrap"><table>
-        <tr><th>Option</th><th>Choice</th><th class="num">Units</th></tr>
-        {% for _p, n, v, u, _o in option_totals %}<tr><td class="small">{{ n }}</td><td>{{ v }}</td><td class="num">{{ u }}</td></tr>{% endfor %}
-      </table></div>
-    </details>
-    {% else %}
-    <p class="small muted" style="margin-top:10px">Once orders with options come in, the names and choices will be suggested as you type.</p>
-    {% endif %}
-  </section>
-  {% endif %}
-
-  {% if used_in %}
+  {% if used_in or used_in_sets %}
   <section class="panel">
     <h2>Used in</h2>
-    <ul>{% for line in used_in %}<li><a href="{{ url_for('views.item_detail', item_id=line.product_id) }}">{{ line.product.name }}</a> <span class="muted">× {{ line.quantity }}</span></li>{% endfor %}</ul>
+    <ul>
+      {% for line in used_in %}<li><a href="{{ url_for('views.item_detail', item_id=line.product_id) }}">{{ line.product.name }}</a> <span class="muted">× {{ line.quantity }}</span></li>{% endfor %}
+      {% for p in used_in_sets %}<li><a href="{{ url_for('views.item_detail', item_id=p.option_set.product_id) }}#options">{{ p.option_set.product.name }}</a> <span class="muted">· {{ p.option_set.label }} × {{ p.quantity }}</span></li>{% endfor %}
+    </ul>
   </section>
   {% endif %}
 </div>
+
+{% if item.kind == 'product' %}
+<section class="panel" id="options">
+  <div class="head">
+    <h2>Sub-variations</h2>
+    <a class="btn primary" href="{{ url_for('views.option_set_new', item_id=item.id) }}">+ New sub-variation</a>
+  </div>
+  <p class="small muted">For options set up in Infinite Options. Each sub-variation is "when option X is Y, use these parts". When this product sells, the parts of the sub-variation the customer chose are used up, and each sub-variation's availability is worked out from its parts.{% if item.components %} A product with sub-variations doesn't use its general parts list.{% endif %}
+    {% if item.stock_group|length > 1 %}<br><b>Shared by all linked items:</b> {% for g in item.stock_group %}{{ g.name }}{{ ', ' if not loop.last }}{% endfor %}.{% endif %}</p>
+  <div class="table-wrap"><table>
+    <tr><th>When</th><th>Uses parts</th><th class="num">Available</th><th></th></tr>
+    {% for s in item.sub_variations %}
+    <tr>
+      <td><span class="small muted">{{ s.option_name }}</span><br><b>{{ 'any value' if s.option_value == '*' else s.option_value }}</b></td>
+      <td class="small">
+        {% for p in s.parts %}{{ p.quantity }} × <a href="{{ url_for('views.item_detail', item_id=p.component_id) }}">{{ p.component.name }}</a> <span class="muted">({{ p.component.on_hand }})</span>{{ ', ' if not loop.last }}{% endfor %}
+      </td>
+      <td class="num">
+        {% if s.available <= 0 %}<span class="pill neg">0</span>{% elif item.reorder_point and s.available <= item.reorder_point %}<span class="pill low">{{ s.available }}</span>{% else %}{{ s.available }}{% endif %}
+        {% if s.available <= 0 or (item.reorder_point and s.available <= item.reorder_point) %}
+        <div class="small muted">short on {% for p in s.limiting_parts %}{{ p.component.name }}{{ ', ' if not loop.last }}{% endfor %}</div>
+        {% endif %}
+      </td>
+      <td class="num" style="white-space:nowrap">
+        <a class="small" href="{{ url_for('views.option_set_edit', item_id=item.id, set_id=s.id) }}">Edit</a>
+        <form class="inline" method="post" action="{{ url_for('views.option_set_delete', item_id=item.id, set_id=s.id) }}" onsubmit="return confirm({{ ('Remove the sub-variation ' ~ s.label ~ '?')|tojson|forceescape }})"><button class="link danger small">Remove</button></form>
+      </td>
+    </tr>
+    {% else %}
+    <tr><td colspan="4" class="muted">No sub-variations. This product's stock works as normal.</td></tr>
+    {% endfor %}
+  </table></div>
+  {% if item.has_sub_variations %}<p class="small muted">Sub-variations that use the same parts draw from the same stock, so selling one can lower the others.</p>{% endif %}
+  {% if option_totals %}
+  <details style="margin-top:12px"><summary>Options customers chose (last 12 months)</summary>
+    <div class="table-wrap"><table>
+      <tr><th>Option</th><th>Choice</th><th class="num">Units</th></tr>
+      {% for _p, n, v, u, _o in option_totals %}<tr><td class="small">{{ n }}</td><td>{{ v }}</td><td class="num">{{ u }}</td></tr>{% endfor %}
+    </table></div>
+  </details>
+  {% endif %}
+</section>
+{% endif %}
 
 {% if item.notes or item.supplier %}
 <section class="panel">

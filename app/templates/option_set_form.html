@@ -1,0 +1,118 @@
+{% extends "base.html" %}
+{% block title %}{{ 'Edit' if option_set else 'New' }} sub-variation · {{ item.name }}{% endblock %}
+{% block content %}
+<p class="small"><a href="{{ url_for('views.item_detail', item_id=item.id) }}#options">← {{ item.name }}</a></p>
+<h1>{{ 'Edit sub-variation' if option_set else 'New sub-variation' }}</h1>
+{% if item.stock_group|length > 1 %}
+<p class="muted">Shared by all linked items: {% for g in item.stock_group %}{{ g.name }}{{ ', ' if not loop.last }}{% endfor %}.</p>
+{% endif %}
+
+{% macro part_row(selected_id=none, qty=1) %}
+<div class="row set-row" style="margin-bottom:8px">
+  <select name="set_component" class="set-select" style="flex:1 1 280px" aria-label="Part">
+    <option value="">Choose a part…</option>
+    {% for p in parts %}
+    <option value="{{ p.id }}" data-kind="{{ p.kind }}" data-brand="{{ p.brand_id or 'none' }}" data-search="{{ (p.name ~ ' ' ~ (p.sku or ''))|lower|trim }}" {{ 'selected' if p.id == selected_id }}>{{ p.name }}{% if p.sku %} ({{ p.sku }}){% endif %}{% if p.kind == 'product' %} [product]{% endif %} · {{ p.on_hand }} on hand</option>
+    {% endfor %}
+  </select>
+  <input name="set_qty" type="number" min="1" value="{{ qty }}" style="width:80px" aria-label="Quantity per unit">
+  <button type="button" class="link danger" onclick="removeSetRow(this)">Remove</button>
+</div>
+{% endmacro %}
+
+<form method="post" class="panel">
+  <div class="fields">
+    <div><label for="opt-name">When option</label>
+      <input id="opt-name" name="option_name" list="opt-names" value="{{ form.option_name }}" required placeholder="e.g. Vehicle"></div>
+    <div><label for="opt-value">is</label>
+      <input id="opt-value" name="option_value" list="opt-values" value="{{ form.option_value }}" required placeholder="e.g. 5th Gen 4Runner"></div>
+  </div>
+  <p class="small muted">Type these exactly as Infinite Options sends them; names and choices from past orders are suggested as you type. Upper/lower case doesn't matter. Use <code>*</code> as the choice to match any value.</p>
+  <datalist id="opt-names">{% for n in seen_names %}<option value="{{ n }}">{% endfor %}</datalist>
+  <datalist id="opt-values">{% for v in seen_values %}<option value="{{ v }}">{% endfor %}</datalist>
+
+  <h2 style="margin-top:16px">Then use these parts (per unit sold)</h2>
+  {% if parts %}
+  <div class="row" style="margin-bottom:8px">
+    <input type="search" id="pf-q" placeholder="Search name or SKU" style="flex:1 1 200px" aria-label="Search parts">
+    <select id="pf-kind" aria-label="Filter by type">
+      <option value="">All types</option>
+      <option value="part" selected>Parts</option>
+      <option value="product">Products</option>
+    </select>
+    <select id="pf-brand" aria-label="Filter by brand">
+      <option value="">All brands</option>
+      <option value="none">(No brand)</option>
+      {% for b in brands %}<option value="{{ b.id }}">{{ b.name }}</option>{% endfor %}
+    </select>
+    <span class="small muted" id="pf-count"></span>
+  </div>
+  <div id="set-rows">
+    {% for cid, qty in form.rows %}{{ part_row(cid, qty) }}{% endfor %}
+    {% if not form.rows %}{{ part_row() }}{% endif %}
+  </div>
+  <template id="set-template">{{ part_row() }}</template>
+  <button type="button" onclick="addSetRow()">+ Add part</button>
+  {% else %}
+  <p class="muted">No parts yet. Create some first (Items → New part).</p>
+  {% endif %}
+
+  <div class="actions" style="margin-top:16px">
+    <button class="primary">Save sub-variation</button>
+    <a class="btn" href="{{ url_for('views.item_detail', item_id=item.id) }}#options">Cancel</a>
+  </div>
+</form>
+
+{% if parts %}
+<script>
+  const rows = document.getElementById('set-rows');
+  const tpl = document.getElementById('set-template');
+  // Dropdowns are rebuilt from this master list because Safari ignores hidden <option>s.
+  const allOpts = Array.from(tpl.content.querySelector('select').options).map(o => o.cloneNode(true));
+  const pf = { q: document.getElementById('pf-q'), kind: document.getElementById('pf-kind'),
+               brand: document.getElementById('pf-brand'), count: document.getElementById('pf-count') };
+  const selects = () => Array.from(rows.querySelectorAll('.set-select'));
+
+  function fits(o) {
+    const words = pf.q.value.toLowerCase().split(/\s+/).filter(Boolean);
+    return (!pf.kind.value || o.dataset.kind === pf.kind.value) &&
+           (!pf.brand.value || o.dataset.brand === pf.brand.value) &&
+           words.every(w => o.dataset.search.includes(w));
+  }
+  function refresh() {
+    const chosen = selects().map(s => s.value).filter(Boolean);
+    selects().forEach(function (sel) {
+      const current = sel.value;
+      sel.innerHTML = '';
+      allOpts.forEach(function (o) {
+        const keep = !o.value || o.value === current;
+        const taken = o.value && chosen.includes(o.value) && o.value !== current;
+        if (keep || (o.value && !taken && fits(o))) sel.appendChild(o.cloneNode(true));
+      });
+      sel.value = current;
+    });
+    const total = allOpts.length - 1, shown = allOpts.filter(o => o.value && fits(o)).length;
+    pf.count.textContent = shown === total ? total + ' items' : shown + ' of ' + total + ' match';
+  }
+  function addSetRow() {
+    rows.appendChild(tpl.content.cloneNode(true));
+    refresh();
+    const s = selects(); s[s.length - 1].focus();
+  }
+  function removeSetRow(btn) {
+    btn.closest('.set-row').remove();
+    if (!rows.children.length) rows.appendChild(tpl.content.cloneNode(true));
+    refresh();
+  }
+  rows.addEventListener('change', refresh);
+  ['input', 'change'].forEach(ev => [pf.q, pf.kind, pf.brand].forEach(el => el.addEventListener(ev, refresh)));
+  pf.q.addEventListener('keydown', e => {
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    const empty = selects().find(s => !s.value);
+    (empty || selects()[0]).focus();
+  });
+  refresh();
+</script>
+{% endif %}
+{% endblock %}

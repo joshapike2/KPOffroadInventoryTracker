@@ -35,6 +35,7 @@ def pushable(items):
         if i.kind == "product"
         and i.shopify_inventory_item_id
         and i.tracked
+        and not i.has_sub_variations  # tracked only in this app, never sent to Shopify
         and (i.parts_based or not i.made_to_order)
     ]
 

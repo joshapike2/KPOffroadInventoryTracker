@@ -53,12 +53,12 @@ class Item(db.Model):
         cascade="all, delete-orphan",
         back_populates="product",
     )
-    option_rules = db.relationship(
-        "OptionRule",
-        foreign_keys="OptionRule.product_id",
+    # Sub-variations. Only meaningful on a group's stock_root; use `sub_variations`.
+    option_sets = db.relationship(
+        "OptionSet",
         cascade="all, delete-orphan",
         back_populates="product",
-        order_by="OptionRule.option_name, OptionRule.option_value",
+        order_by="OptionSet.option_name, OptionSet.option_value",
     )
 
     stock_source = db.relationship(
@@ -103,20 +103,42 @@ class Item(db.Model):
         )
 
     @property
+    def sub_variations(self):
+        """Option sets for this product, shared across its linked-stock group."""
+        if self.kind != "product":
+            return []
+        return self.stock_root.option_sets
+
+    @property
+    def has_sub_variations(self):
+        return bool(self.sub_variations)
+
+    @property
     def parts_based(self):
         """Made to order from a parts list: availability comes from the parts."""
-        return self.made_to_order and bool(self.components)
+        return self.made_to_order and bool(self.components) and not self.has_sub_variations
 
     @property
     def available(self):
-        """What can be sold right now."""
+        """What can be sold right now. For sub-variation products, the most of
+        any one sub-variation (they may share parts, so these don't add up)."""
+        if self.has_sub_variations:
+            return max(s.available for s in self.sub_variations)
         return self.buildable if self.parts_based else self.on_hand
+
+    @property
+    def sub_variations_out(self):
+        return [s for s in self.sub_variations if s.available <= 0]
 
     @property
     def low(self):
         # Linked items are reported once, on the item that holds the count.
         if self.stock_source_id:
             return False
+        if self.has_sub_variations:
+            return self.reorder_point > 0 and any(
+                s.available <= self.reorder_point for s in self.sub_variations
+            )
         return self.reorder_point > 0 and self.available <= self.reorder_point
 
     @property
@@ -197,24 +219,57 @@ class OrderLine(db.Model):
     variant_id = db.Column(db.String(40))
     quantity = db.Column(db.Integer, nullable=False, default=1)
     properties = db.Column(db.JSON, nullable=False, default=list)  # [[name, value], ...]
+    # For sub-variation products: labels of the sub-variations used, "" if none
+    # matched (so no parts were deducted), None for other products.
+    option_match = db.Column(db.String(500))
 
     order = db.relationship("ProcessedOrder", back_populates="lines")
     item = db.relationship("Item")
 
 
-class OptionRule(db.Model):
-    """When `product` sells with option `option_name` = `option_value`,
-    use up `quantity` of `component` per unit sold."""
+class OptionSet(db.Model):
+    """A sub-variation: when `product` sells with option `option_name` =
+    `option_value`, it uses up this set's parts (per unit sold).
+
+    Sets belong to the item that holds a shared-stock group's count, so every
+    linked item uses the same sub-variations.
+    """
 
     id = db.Column(db.Integer, primary_key=True)
     product_id = db.Column(db.Integer, db.ForeignKey("item.id"), nullable=False, index=True)
     option_name = db.Column(db.String(255), nullable=False)
     option_value = db.Column(db.String(255), nullable=False)  # "*" matches any value
-    component_id = db.Column(db.Integer, db.ForeignKey("item.id"), nullable=False)
-    quantity = db.Column(db.Integer, nullable=False, default=1)
 
-    product = db.relationship("Item", foreign_keys=[product_id], back_populates="option_rules")
-    component = db.relationship("Item", foreign_keys=[component_id])
+    product = db.relationship("Item", back_populates="option_sets")
+    parts = db.relationship(
+        "OptionSetPart",
+        back_populates="option_set",
+        cascade="all, delete-orphan",
+        order_by="OptionSetPart.id",
+    )
+
+    @property
+    def label(self):
+        value = "any value" if self.option_value == "*" else self.option_value
+        return f"{self.option_name}: {value}"
+
+    @property
+    def available(self):
+        """How many of this sub-variation the parts on hand can make."""
+        if not self.parts:
+            return 0
+        return max(0, min(max(0, p.component.on_hand) // p.quantity for p in self.parts))
+
+    @property
+    def limiting_parts(self):
+        n = self.available
+        return [p for p in self.parts if max(0, p.component.on_hand) // p.quantity <= n]
+
+    def same_choice(self, other):
+        return (self.option_name.strip().lower(), self.option_value.strip().lower()) == (
+            other.option_name.strip().lower(),
+            other.option_value.strip().lower(),
+        )
 
     def matches(self, properties):
         """Return the matching property value, or None."""
@@ -231,6 +286,16 @@ class OptionRule(db.Model):
             if want_value in choices:
                 return value
         return None
+
+
+class OptionSetPart(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    option_set_id = db.Column(db.Integer, db.ForeignKey("option_set.id"), nullable=False, index=True)
+    component_id = db.Column(db.Integer, db.ForeignKey("item.id"), nullable=False)
+    quantity = db.Column(db.Integer, nullable=False, default=1)
+
+    option_set = db.relationship("OptionSet", back_populates="parts")
+    component = db.relationship("Item")
 
 
 class Setting(db.Model):

@@ -1,9 +1,17 @@
 {% macro count(item) -%}
+  {%- if item.has_sub_variations -%}
+  {%- set total = item.sub_variations|length -%}{%- set out = item.sub_variations_out|length -%}
+  <span class="small muted" title="Sub-variations in stock, worked out from their parts">sub-variations </span>
+  {%- if out == total -%}<span class="pill neg">0 / {{ total }}</span>
+  {%- elif out or item.low -%}<span class="pill low">{{ total - out }} / {{ total }}</span>
+  {%- else -%}{{ total }} / {{ total }}{%- endif -%}
+  {%- else -%}
   {%- set n = item.available -%}
   {%- if item.parts_based -%}<span class="small muted" title="How many can be made from parts on hand">from parts </span>{%- endif -%}
   {%- if n < 0 or (item.parts_based and n == 0) -%}<span class="pill neg">{{ n }}</span>
   {%- elif item.low -%}<span class="pill low">{{ n }}</span>
   {%- else -%}{{ n }}{%- endif -%}
+  {%- endif -%}
 {%- endmacro %}
 
 {% macro delta(d) -%}

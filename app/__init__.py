@@ -34,13 +34,56 @@ def _database_url():
 
 
 def _upgrade_schema():
-    """Add columns introduced after a database was first created."""
-    existing = {c["name"] for c in inspect(db.engine).get_columns("item")}
+    """Bring a database created by an older version up to date."""
+    insp = inspect(db.engine)
+    item_cols = {c["name"] for c in insp.get_columns("item")}
+    line_cols = {c["name"] for c in insp.get_columns("order_line")}
     with db.engine.begin() as conn:
-        if "stocked" not in existing:
+        if "stocked" not in item_cols:
             conn.execute(text("ALTER TABLE item ADD COLUMN stocked BOOLEAN"))
-        if "stock_source_id" not in existing:
+        if "stock_source_id" not in item_cols:
             conn.execute(text("ALTER TABLE item ADD COLUMN stock_source_id INTEGER REFERENCES item(id)"))
+        if "option_match" not in line_cols:
+            conn.execute(text("ALTER TABLE order_line ADD COLUMN option_match VARCHAR(500)"))
+    if "option_rule" in insp.get_table_names():
+        _migrate_option_rules()
+
+
+def _migrate_option_rules():
+    """Old 'option parts' were one part per rule; group rules with the same
+    product, option and choice into one sub-variation. The old table is kept,
+    renamed to option_rule_backup, so nothing is lost."""
+    from .models import Item, OptionSet, OptionSetPart
+
+    rows = db.session.execute(
+        text("SELECT product_id, option_name, option_value, component_id, quantity FROM option_rule ORDER BY id")
+    ).all()
+    sets = {}
+    for product_id, name, value, component_id, qty in rows:
+        product = db.session.get(Item, product_id)
+        if product is None or db.session.get(Item, component_id) is None:
+            continue
+        root = product.stock_root  # linked items share one set of sub-variations
+        key = (root.id, name.strip().lower(), value.strip().lower())
+        if key not in sets:
+            existing = next(
+                (s for s in root.option_sets
+                 if (s.option_name.strip().lower(), s.option_value.strip().lower()) == key[1:]),
+                None,
+            )
+            sets[key] = existing or OptionSet(product=root, option_name=name.strip(), option_value=value.strip())
+            db.session.add(sets[key])
+        option_set = sets[key]
+        part = next((p for p in option_set.parts if p.component_id == component_id), None)
+        if part:
+            part.quantity += qty
+        else:
+            option_set.parts.append(OptionSetPart(component_id=component_id, quantity=qty))
+    if "option_rule_backup" in inspect(db.engine).get_table_names():
+        db.session.execute(text("DROP TABLE option_rule"))  # an earlier backup already exists
+    else:
+        db.session.execute(text("ALTER TABLE option_rule RENAME TO option_rule_backup"))
+    db.session.commit()
 
 
 def create_app(test_config=None):

@@ -246,64 +246,203 @@ def test_parts_list_on_product_form(app, client):
     assert client.get(f"/items/{kit.id}/edit").status_code == 200
 
 
-def test_infinite_options_use_option_parts(app, client):
-    from app.models import OptionRule, OrderLine
+def sub_variation(product, name, value, *parts):
+    from app.models import OptionSet, OptionSetPart
 
-    kit = make("Alignment Kit", 0, shopify_variant_id="500", made_to_order=True)
-    hardware = make("Hardware Pack", 50, kind="part")
-    bracket_5g = make("5G4R Bracket Set", 10, kind="part")
-    bracket_3g = make("3G4R Bracket Set", 10, kind="part")
-    tool = make("Alignment Tool", 10, kind="part")
-    kit.components = [BomLine(component=hardware, quantity=1)]
-    kit.option_rules = [
-        OptionRule(option_name="Vehicle", option_value="5th Gen 4Runner", component=bracket_5g, quantity=1),
-        OptionRule(option_name="Vehicle", option_value="3rd Gen 4Runner", component=bracket_3g, quantity=1),
-        OptionRule(option_name="Add-ons", option_value="Alignment Tool", component=tool, quantity=1),
-    ]
+    s = OptionSet(option_name=name, option_value=value,
+                  parts=[OptionSetPart(component=c, quantity=q) for c, q in parts])
+    product.stock_root.option_sets.append(s)
     db.session.commit()
+    return s
+
+
+def test_sub_variations_from_infinite_options(app, client, monkeypatch):
+    from app import sync
+    from app.models import OrderLine
+
+    fake = RecordingShopify()
+    monkeypatch.setattr(sync.ShopifyClient, "from_config", classmethod(lambda cls: fake))
+    app.config["SHOPIFY_PUSH_STOCK"] = True
+    kit = make("Alignment Kit", 0, shopify_variant_id="500", shopify_inventory_item_id="9500")
+    hardware = make("Hardware Pack", 6, kind="part")
+    bracket_5g = make("5G4R Bracket Set", 10, kind="part")
+    bracket_3g = make("3G4R Bracket Set", 1, kind="part")
+    old_part = make("Old general part", 50, kind="part")
+    kit.components = [BomLine(component=old_part, quantity=1)]  # ignored once it has sub-variations
+    db.session.commit()
+    s5 = sub_variation(kit, "Vehicle", "5th Gen 4Runner", (bracket_5g, 1), (hardware, 2))
+    s3 = sub_variation(kit, "Vehicle", "3rd Gen 4Runner", (bracket_3g, 1), (hardware, 2))
+
+    # Each sub-variation's availability comes from its own parts, and they share the hardware.
+    assert (s5.available, s3.available) == (3, 1)
+    assert [p.component.name for p in s5.limiting_parts] == ["Hardware Pack"]
+    assert kit.has_sub_variations and not kit.parts_based and kit.available == 3
+
     payload = {
         "id": 900, "name": "#1900", "cancelled_at": None,
         "line_items": [{
             "variant_id": 500, "sku": None, "quantity": 2, "name": "Alignment Kit",
             "properties": [
                 {"name": "Vehicle", "value": "5th gen 4runner"},  # case differs
-                {"name": "Add-ons", "value": "Alignment Tool, Decal"},  # checkbox list
                 {"name": "_io_order_group", "value": "abc"},  # hidden app field
-                {"name": "Engraving", "value": ""},
             ],
         }],
     }
-    resp = signed_post(client, "/webhooks/shopify/orders-create", payload)
-    assert resp.status_code == 200
+    assert signed_post(client, "/webhooks/shopify/orders-create", payload).status_code == 200
     db.session.expire_all()
-    assert (hardware.on_hand, bracket_5g.on_hand, bracket_3g.on_hand, tool.on_hand) == (48, 8, 10, 8)
+    # Only the chosen sub-variation's parts are used; the general parts list and the
+    # product's own count are untouched; nothing is sent to Shopify.
+    assert (bracket_5g.on_hand, hardware.on_hand, bracket_3g.on_hand) == (8, 2, 1)
+    assert (old_part.on_hand, kit.on_hand) == (50, 0)
+    assert (s5.available, s3.available) == (1, 1)
+    assert fake.pushed == {}
     line = db.session.query(OrderLine).one()
-    assert line.properties == [["Vehicle", "5th gen 4runner"], ["Add-ons", "Alignment Tool, Decal"]]
+    assert line.option_match == "Vehicle: 5th Gen 4Runner"
 
+    # An order whose option matches no sub-variation uses nothing and is flagged.
+    signed_post(client, "/webhooks/shopify/orders-create", {
+        "id": 901, "name": "#1901", "cancelled_at": None,
+        "line_items": [{"variant_id": 500, "quantity": 1, "properties": [{"name": "Vehicle", "value": "FJ Cruiser"}]}],
+    })
+    db.session.expire_all()
+    assert hardware.on_hand == 2
     page = client.get("/orders").data
-    assert b"5th gen 4runner" in page and b"#1900" in page
-    csv_text = client.get("/orders.csv").data.decode()
-    assert "Vehicle" in csv_text.splitlines()[0] and "5th gen 4runner" in csv_text
+    assert b"used Vehicle: 5th Gen 4Runner" in page and b"no sub-variation matched" in page
+    assert "(none matched)" in client.get("/orders.csv").data.decode()
+
     detail = client.get(f"/items/{kit.id}").data
-    assert b"Option parts" in detail and b'<option value="Vehicle">' in detail
+    assert b"Sub-variations" in detail and b"5th Gen 4Runner" in detail and b"Parts list" not in detail
+    assert b"sub-variations " in client.get("/items").data
+
+    # Selling the last hardware puts both sub-variations out; the dashboard lists each.
+    signed_post(client, "/webhooks/shopify/orders-create", {
+        "id": 902, "name": "#1902", "cancelled_at": None,
+        "line_items": [{"variant_id": 500, "quantity": 1, "properties": [{"name": "Vehicle", "value": "3rd Gen 4Runner"}]}],
+    })
+    db.session.expire_all()
+    assert (s5.available, s3.available) == (0, 0)
+    dash = client.get("/").data.decode()
+    assert "Vehicle: 5th Gen 4Runner" in dash and "Vehicle: 3rd Gen 4Runner" in dash and "Hardware Pack (0/2)" in dash
 
     signed_post(client, "/webhooks/shopify/orders-cancelled", payload)
     db.session.expire_all()
-    assert (hardware.on_hand, bracket_5g.on_hand, tool.on_hand) == (50, 10, 10)
+    assert (bracket_5g.on_hand, hardware.on_hand) == (10, 4)
 
 
-def test_option_rule_ui(app, client):
+def test_sub_variation_form(app, client):
     kit = make("Alignment Kit", 0)
-    part = make("Bracket", 5, kind="part")
-    client.post(f"/items/{kit.id}/options", data={"option_name": "Vehicle", "option_value": "",
-                                                  "component_id": part.id, "quantity": 2})
+    a = make("Bracket", 5, kind="part")
+    b = make("Bolt", 40, kind="part")
+    page = client.get(f"/items/{kit.id}/sub-variations/new").data
+    assert b"+ Add part" in page and b'id="pf-q"' in page
+    client.post(f"/items/{kit.id}/sub-variations/new", data={
+        "option_name": "Vehicle", "option_value": "Tacoma",
+        "set_component": [str(a.id), str(b.id), str(b.id), ""], "set_qty": ["1", "4", "2", "1"]})
     db.session.expire_all()
-    (rule,) = kit.option_rules
-    assert (rule.option_value, rule.quantity) == ("*", 2)
-    assert rule.matches([["vehicle", "Anything"]]) == "Anything"
-    client.post(f"/items/{kit.id}/options/{rule.id}/delete")
+    (s,) = kit.option_sets
+    assert {(p.component.name, p.quantity) for p in s.parts} == {("Bracket", 1), ("Bolt", 6)}
+    assert s.available == 5
+
+    # Duplicate choice and no parts are refused.
+    resp = client.post(f"/items/{kit.id}/sub-variations/new", data={
+        "option_name": "vehicle", "option_value": "TACOMA", "set_component": [str(a.id)], "set_qty": ["1"]},
+        follow_redirects=True)
+    assert b"already a sub-variation" in resp.data
+    resp = client.post(f"/items/{kit.id}/sub-variations/new", data={
+        "option_name": "Vehicle", "option_value": "4Runner", "set_component": [""], "set_qty": ["1"]})
+    assert b"Add at least one part" in resp.data
     db.session.expire_all()
-    assert kit.option_rules == []
+    assert len(kit.option_sets) == 1
+
+    # Edit: drop the bracket, change the bolts; wildcard choice.
+    client.post(f"/items/{kit.id}/sub-variations/{s.id}", data={
+        "option_name": "Vehicle", "option_value": "", "set_component": [str(b.id)], "set_qty": ["8"]})
+    db.session.expire_all()
+    assert [(p.component.name, p.quantity) for p in s.parts] == [("Bolt", 8)]
+    assert s.option_value == "*" and s.matches([["VEHICLE", "anything"]]) == "anything"
+    assert b"any value" in client.get(f"/items/{kit.id}").data
+    client.post(f"/items/{kit.id}/sub-variations/{s.id}/delete")
+    db.session.expire_all()
+    assert kit.option_sets == []
+
+
+def test_linked_items_share_sub_variations(app, client):
+    from app.inventory import link_stock, unlink_stock
+
+    nut = make("Nut", 9, kind="part")
+    plate = make("Plate", 4, kind="part")
+    a = make("Double Shear - Tacoma", 0, shopify_variant_id="71")
+    b = make("Double Shear - 4Runner", 0, shopify_variant_id="72")
+    sub_variation(a, "Finish", "Raw", (plate, 1), (nut, 3))
+    sub_variation(b, "Finish", "Raw", (plate, 2))  # same choice as A's: dropped on link
+    sub_variation(b, "Finish", "Black", (plate, 1), (nut, 3))
+    link_stock([b], a)
+    db.session.commit()
+    db.session.expire_all()
+    assert {s.option_value for s in a.sub_variations} == {"Raw", "Black"}
+    assert b.sub_variations == a.sub_variations and b.option_sets == []
+    assert {(s.option_value, s.available) for s in b.sub_variations} == {("Raw", 3), ("Black", 3)}
+
+    # Selling the linked variant uses the shared sub-variations.
+    apply_order(order(800, (72, None, 1)) | {"line_items": [
+        {"variant_id": 72, "quantity": 1, "properties": [{"name": "Finish", "value": "Black"}]}]})
+    db.session.expire_all()
+    assert (nut.on_hand, plate.on_hand) == (6, 3)
+
+    # Editing from the linked item edits the group's sub-variations.
+    black = next(s for s in b.sub_variations if s.option_value == "Black")
+    client.post(f"/items/{b.id}/sub-variations/{black.id}", data={
+        "option_name": "Finish", "option_value": "Black", "set_component": [str(nut.id)], "set_qty": ["2"]})
+    db.session.expire_all()
+    assert [(p.component.name, p.quantity) for p in black.parts] == [("Nut", 2)]
+    assert b"Shared by all linked items" in client.get(f"/items/{b.id}").data
+
+    # Unlinking gives the item its own copy.
+    unlink_stock(b)
+    db.session.commit()
+    db.session.expire_all()
+    assert {s.option_value for s in b.sub_variations} == {"Raw", "Black"}
+    assert {s.id for s in b.sub_variations}.isdisjoint({s.id for s in a.sub_variations})
+
+
+def test_old_option_rules_become_sub_variations(tmp_path):
+    from sqlalchemy import text as sql
+
+    from app.models import Item as I
+
+    path = tmp_path / "old.db"
+    app1 = create_app({"TESTING": True, "SQLALCHEMY_DATABASE_URI": f"sqlite:///{path}"})
+    with app1.app_context():
+        kit = make("Kit", 0)
+        p1, p2, p3 = make("P1", 9, kind="part"), make("P2", 9, kind="part"), make("P3", 9, kind="part")
+        db.session.execute(sql(
+            "CREATE TABLE option_rule (id INTEGER PRIMARY KEY, product_id INTEGER, option_name VARCHAR(255),"
+            " option_value VARCHAR(255), component_id INTEGER, quantity INTEGER)"))
+        rows = [("Vehicle", "Tacoma", p1.id, 1), ("Vehicle", "Tacoma", p2.id, 2),
+                ("vehicle ", "TACOMA", p2.id, 1), ("Vehicle", "4Runner", p3.id, 3)]
+        for n, v, c, q in rows:
+            db.session.execute(sql("INSERT INTO option_rule (product_id, option_name, option_value, component_id, quantity)"
+                                   " VALUES (:p, :n, :v, :c, :q)"), {"p": kit.id, "n": n, "v": v, "c": c, "q": q})
+        db.session.commit()
+        kit_id = kit.id
+        db.session.remove()
+    app2 = create_app({"TESTING": True, "SQLALCHEMY_DATABASE_URI": f"sqlite:///{path}"})
+    with app2.app_context():
+        kit = db.session.get(I, kit_id)
+        got = {(s.option_value, frozenset((p.component.name, p.quantity) for p in s.parts)) for s in kit.option_sets}
+        assert got == {("Tacoma", frozenset({("P1", 1), ("P2", 3)})), ("4Runner", frozenset({("P3", 3)}))}
+        tables = inspect_tables(db.engine)
+        assert "option_rule" not in tables and "option_rule_backup" in tables
+    # Starting again doesn't convert the rules a second time.
+    app3 = create_app({"TESTING": True, "SQLALCHEMY_DATABASE_URI": f"sqlite:///{path}"})
+    with app3.app_context():
+        assert len(db.session.get(I, kit_id).option_sets) == 2
+
+
+def inspect_tables(engine):
+    from sqlalchemy import inspect as sa_inspect
+
+    return sa_inspect(engine).get_table_names()
 
 
 class RecordingShopify:
@@ -386,7 +525,7 @@ def test_stock_from_shared_parts(app, client, monkeypatch):
     assert (nuts.on_hand, plate.on_hand, a.available, b.available, plain.on_hand) == (0, 9, 0, 0, 4)
     assert fake.pushed == {"931": 0, "932": 0}
     dash = client.get("/").data
-    assert b"Products out of stock" in dash and b"Short on Nut (0/3)" in dash
+    assert b"Out of stock" in dash and b"Short on Nut (0/3)" in dash
 
     # Receiving nuts updates every product that uses them.
     fake.pushed.clear()

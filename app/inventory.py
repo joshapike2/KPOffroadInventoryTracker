@@ -3,7 +3,7 @@
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 
-from .models import Item, Movement, OrderLine, ProcessedOrder, db
+from .models import Item, Movement, OptionSet, OptionSetPart, OrderLine, ProcessedOrder, db
 
 
 def change_stock(item, delta, reason, *, order_id=None, reference=None, note=None):
@@ -65,6 +65,8 @@ def link_stock(items, source, add_counts=False):
         followers = list(item.sharers)
         if item.stock_source_id is None and add_counts:
             added += item.on_hand
+        if item.stock_source_id is None:
+            _move_option_sets(item, source)
         for f in followers:
             f.stock_source = source
         item.stock_source = source
@@ -85,11 +87,37 @@ def link_stock(items, source, add_counts=False):
         _mirror(source, source.on_hand)
 
 
+def _move_option_sets(item, source):
+    """A group shares one set of sub-variations, kept on the item holding the
+    count. When `item` joins `source`'s group, its sub-variations move across;
+    any for a choice the group already has are dropped."""
+    for option_set in list(item.option_sets):
+        if any(option_set.same_choice(s) for s in source.option_sets):
+            db.session.delete(option_set)
+            item.option_sets.remove(option_set)
+        else:
+            option_set.product = source  # moves it between the two collections
+
+
+def _copy_option_sets(source, item):
+    for s in source.option_sets:
+        item.option_sets.append(
+            OptionSet(
+                option_name=s.option_name,
+                option_value=s.option_value,
+                parts=[OptionSetPart(component=p.component, quantity=p.quantity) for p in s.parts],
+            )
+        )
+
+
 def unlink_stock(item):
-    """Give a linked item its own count again (starting from the shared count)."""
+    """Give a linked item its own count again (starting from the shared count).
+    It keeps a copy of the group's sub-variations."""
     source = item.stock_source
     if source is None:
         return
+    if item.kind == "product":
+        _copy_option_sets(source, item)
     item.stock_source = None
     db.session.flush()
     db.session.expire(source, ["sharers"])
@@ -186,18 +214,22 @@ def apply_order(order, source="webhook"):
         )
         if item is None or not item.tracked or qty <= 0:
             continue
-        _deduct_for_sale(item, qty, order_id, name)
-        for rule in item.option_rules:
-            value = rule.matches(props)
-            if value is not None:
-                change_stock(
-                    rule.component,
-                    -rule.quantity * qty,
-                    "sale",
-                    order_id=order_id,
-                    reference=name,
-                    note=f"{item.name}: {rule.option_name} = {value}",
-                )
+        if item.has_sub_variations:
+            # Stock comes only from the matching sub-variations' parts.
+            matched = [s for s in item.sub_variations if s.matches(props) is not None]
+            for option_set in matched:
+                for part in option_set.parts:
+                    change_stock(
+                        part.component,
+                        -part.quantity * qty,
+                        "sale",
+                        order_id=order_id,
+                        reference=name,
+                        note=f"{qty} x {item.name} ({option_set.label})",
+                    )
+            record.lines[-1].option_match = "; ".join(s.label for s in matched)[:500]
+        else:
+            _deduct_for_sale(item, qty, order_id, name)
         applied += 1
     record.lines_applied = applied
     db.session.commit()
