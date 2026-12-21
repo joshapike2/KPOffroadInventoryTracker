@@ -14,6 +14,7 @@
       {% set ep = request.endpoint or '' %}
       <a href="{{ url_for('views.dashboard') }}" class="{{ 'on' if ep == 'views.dashboard' }}">Dashboard</a>
       <a href="{{ url_for('views.items') }}" class="{{ 'on' if ep.startswith('views.item') }}">Items</a>
+      <a href="{{ url_for('views.picker') }}" class="{{ 'on' if ep == 'views.picker' }}">Part Picker</a>
       <a href="{{ url_for('views.orders') }}" class="{{ 'on' if ep.startswith('views.orders') }}">Orders</a>
       <a href="{{ url_for('views.brands') }}" class="{{ 'on' if ep.startswith('views.brand') }}">Brands</a>
       <a href="{{ url_for('views.activity') }}" class="{{ 'on' if ep == 'views.activity' }}">Activity</a>

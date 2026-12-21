@@ -610,6 +610,177 @@ def test_linking_to_any_member_brings_the_whole_group(app, client, how):
         assert i.is_made_to_order and i.available == 10
 
 
+def _kit_with_setup(name, octagon, cam_tab):
+    kit = make(name, 0, made_to_order=True)
+    sub_variation(kit, "Kit", "Cam Tabs Only", (cam_tab, 4))
+    sub_variation(kit, "Kit", "Octagons and Bolts Only", (octagon, 4))
+    return kit
+
+
+def _setup_counts():
+    from app.models import OptionSet
+
+    return db.session.query(OptionSet).count(), db.session.query(Item).filter(Item.stock_source_id.is_not(None)).count()
+
+
+def test_warning_before_linking_replaces_setups(app, client):
+    """Replays the accident: linking the general kit to every vehicle kit."""
+    oct_34, tab_34 = make('3/4" Octagon', 100, kind="part"), make('3/4" Cam Tab', 100, kind="part")
+    oct_m20, tab_m20 = make("M20 Octagon", 100, kind="part"), make("M20 Cam Tab", 100, kind="part")
+    runner = _kit_with_setup("4th Gen 4Runner Kit", oct_34, tab_34)
+    tacoma = _kit_with_setup("2nd Gen Tacoma Kit", oct_34, tab_34)  # same setup as the 4Runner
+    fj = _kit_with_setup("10-14 FJ Cruiser Kit", oct_m20, tab_m20)
+    fj.components = [BomLine(component=oct_m20, quantity=1)]
+    general = make("Alignment & Cam Tab Upgrade Kit", 0)
+    general.components = [BomLine(component=oct_34, quantity=8)]
+    db.session.commit()
+    before = _setup_counts()
+
+    # From the general kit's edit form.
+    form = {"kind": "product", "name": "Alignment & Cam Tab Upgrade Kit (renamed)", "share_present": "1",
+            "share_ids": [str(runner.id), str(tacoma.id), str(fj.id)], "notes": "keep me"}
+    page = client.post(f"/items/{general.id}/edit", data=form).data.decode()
+    assert "Check before linking" in page
+    # The 4Runner's setup comes first and is kept; the Tacoma's is identical, so only the FJ loses.
+    assert "Its sub-variation <b>Kit: Cam Tabs Only</b></td><td>4th Gen 4Runner Kit's version" in page
+    assert "Kit: Octagons and Bolts Only" in page and "2nd Gen Tacoma" not in page
+    assert "Its parts list: 1 × M20 Octagon</td><td>Alignment &amp; Cam Tab Upgrade Kit (renamed)'s parts list" in page
+    # Nothing was saved, not even the other edits on the form.
+    db.session.expire_all()
+    assert _setup_counts() == before and general.name == "Alignment & Cam Tab Upgrade Kit" and general.notes is None
+    # The form is re-sent exactly, so confirming saves everything.
+    assert f'name="share_ids" value="{fj.id}"' in page and 'name="notes" value="keep me"' in page
+
+    form["confirm_link"] = "1"
+    assert client.post(f"/items/{general.id}/edit", data=form).status_code == 302
+    db.session.expire_all()
+    assert {i.id for i in fj.stock_group} == {general.id, runner.id, tacoma.id, fj.id}
+    assert general.name.endswith("(renamed)") and general.notes == "keep me"
+
+
+def test_warning_before_bulk_linking(app, client):
+    oct_34, oct_m20 = make('3/4" Octagon', 100, kind="part"), make("M20 Octagon", 100, kind="part")
+    tab = make("Cam Tab", 100, kind="part")
+    runner = _kit_with_setup("4Runner Kit", oct_34, tab)
+    tacoma = _kit_with_setup("Tacoma Kit", oct_34, tab)
+    fj = _kit_with_setup("FJ Kit", oct_m20, tab)
+
+    # Identical setups link straight away.
+    resp = client.post("/items/link", data={"ids": [runner.id, tacoma.id], "source_id": runner.id, "mode": "keep"})
+    assert resp.status_code == 302
+    db.session.expire_all()
+    assert tacoma.stock_source_id == runner.id
+
+    # A different one asks first; the chosen item decides whose setup is kept.
+    data = {"ids": [fj.id, tacoma.id], "source_id": fj.id, "mode": "keep"}
+    page = client.post("/items/link", data=data).data.decode()
+    assert "Kit: Octagons and Bolts Only" in page and "FJ Kit's version" in page and "4Runner Kit</td>" in page
+    assert "Kit: Cam Tabs Only" not in page  # same parts in both
+    db.session.expire_all()
+    assert fj.stock_source_id is None and tacoma.stock_source_id == runner.id
+    client.post("/items/link", data=data | {"confirm_link": "1"})
+    db.session.expire_all()
+    assert {i.id for i in fj.stock_group} == {fj.id, runner.id, tacoma.id}
+
+
+def test_part_picker(app, client, monkeypatch):
+    from app import views
+    from app.models import OptionSetSwap
+
+    oct_m20, oct_m20_ss = make("M20 Octagon", 100, kind="part", location="A1"), make("M20 SS Octagon", 3, kind="part")
+    nut, plate = make("Stover Nut", 50, kind="part"), make("M20 Cam Tab", 40, kind="part")
+    fj = make("10-14 FJ Cruiser Kit", 0, shopify_variant_id="701")
+    gx = make("GX 460 Kit", 0, shopify_variant_id="702")
+    s_oct = sub_variation(fj, "Kit", "Octagons and Bolts Only", (oct_m20, 4), (nut, 2))
+    sub_variation(fj, "Kit", "Cam Tabs Only", (plate, 4))
+    s_oct.swaps.append(OptionSetSwap(option_name="Octagons", option_value="Stainless Steel",
+                                     replace_component=oct_m20, with_component=oct_m20_ss))
+    db.session.commit()
+    from app.inventory import link_stock
+
+    link_stock([gx], fj)  # shares the FJ's sub-variations
+    shirt = make("KP Shirt - XL", 5, shopify_variant_id="703")
+    bearing = make("Bearing", 10, kind="part")
+    service = make("Service Kit", 0, shopify_variant_id="704", made_to_order=True)
+    service.components = [BomLine(component=bearing, quantity=2)]
+    drop = Brand(name="Culwell Fabrication", stocked=False)
+    make("Bedcage", 0, shopify_variant_id="705", brand=drop)
+    db.session.commit()
+
+    def line(variant, qty, **props):
+        return {"name": f"variant {variant}", "variant_id": variant, "sku": None, "quantity": qty,
+                "properties": [{"key": k.replace("_", " "), "value": v} for k, v in props.items()]}
+
+    orders = [
+        {"id": "1", "name": "#1400", "created_at": "2026-12-20T10:00:00Z", "status": "UNFULFILLED", "line_items": [
+            line("701", 1, Kit="Octagons and Bolts Only", Octagons="Stainless Steel"),
+            line("703", 2)]},
+        {"id": "2", "name": "#1401", "created_at": "2026-12-21T10:00:00Z", "status": "PARTIALLY_FULFILLED", "line_items": [
+            line("702", 2, Kit="Octagons and Bolts Only"),
+            line("702", 1, Kit="Cam Tabs Only"),
+            line("704", 1), line("705", 1), line("999", 1), line("701", 1, Kit="Something new")]},
+    ]
+
+    class Fake:
+        def unfulfilled_orders(self):
+            return orders
+
+    monkeypatch.setattr(views.ShopifyClient, "from_config", classmethod(lambda cls: Fake()))
+    grab, kits, rows = views._pick_list(orders)
+    assert {(g["item"].name, g["qty"]) for g in grab} == {
+        ("M20 SS Octagon", 4),  # #1400 chose stainless
+        ("M20 Octagon", 8), ("Stover Nut", 2 + 4), ("M20 Cam Tab", 4),
+        ("Bearing", 2), ("KP Shirt - XL", 2)}
+    assert next(g for g in grab if g["item"].name == "Stover Nut")["orders"] == ["#1400", "#1401"]
+    assert grab[-1]["item"].name == "KP Shirt - XL"  # products after parts
+    assert ("10-14 FJ Cruiser Kit", "Kit: Octagons and Bolts Only + Octagons: Stainless Steel", 1) in kits
+    assert ("GX 460 Kit", "Kit: Octagons and Bolts Only", 2) in kits
+    assert ("10-14 FJ Cruiser Kit", "(no sub-variation matched)", 1) in kits
+    assert ("KP Shirt - XL", "", 2) in kits
+    assert sorted(r["status"] for r in rows) == ["dropship", "nomatch", "ok", "ok", "ok", "ok", "ok", "unknown"]
+    # Nothing is taken from stock by looking.
+    assert (oct_m20.on_hand, oct_m20_ss.on_hand, nut.on_hand) == (100, 3, 50)
+
+    page = client.get("/picker").data.decode()
+    assert "Part Picker" in page and "#1400, #1401" in page and "unfulfilled orders" in page
+    assert "not in the app" in page and "no sub-variation matched" in page and "drop-ship" in page
+    assert "<td class=\"small\">A1</td>" in page
+
+    orders.clear()
+    assert "Nothing to pick" in client.get("/picker").data.decode()
+
+
+def test_unfulfilled_orders_from_shopify(app, monkeypatch):
+    from app import shopify
+
+    node = {
+        "id": "gid://shopify/Order/5", "name": "#1500", "createdAt": "2026-12-21T00:00:00Z", "cancelledAt": None,
+        "displayFulfillmentStatus": "PARTIALLY_FULFILLED",
+        "lineItems": {"nodes": [
+            {"name": "Kit", "sku": "K", "unfulfilledQuantity": 2, "variant": {"id": "gid://shopify/ProductVariant/9"},
+             "customAttributes": [{"key": "Kit", "value": "Cam Tabs Only"}]},
+            {"name": "Shipped already", "sku": None, "unfulfilledQuantity": 0, "variant": None, "customAttributes": []},
+        ]},
+    }
+    done = dict(node, id="gid://shopify/Order/6", lineItems={"nodes": [node["lineItems"]["nodes"][1]]})
+    cancelled = dict(node, id="gid://shopify/Order/7", cancelledAt="2026-12-21T01:00:00Z")
+    sent = []
+
+    class Reply:
+        status_code = 200
+
+        def json(self):
+            return {"data": {"orders": {"pageInfo": {"hasNextPage": False, "endCursor": None},
+                                        "nodes": [node, done, cancelled]}}}
+
+    monkeypatch.setattr(shopify.requests, "post", lambda url, **kw: sent.append(kw["json"]["query"]) or Reply())
+    got = shopify.ShopifyClient.from_config().unfulfilled_orders()
+    assert [o["name"] for o in got] == ["#1500"]
+    assert got[0]["line_items"] == [{"name": "Kit", "quantity": 2, "sku": "K", "variant_id": "9",
+                                     "properties": [{"key": "Kit", "value": "Cam Tabs Only"}]}]
+    assert "mutation" not in sent[0]
+
+
 def test_old_option_rules_become_sub_variations(tmp_path):
     from sqlalchemy import text as sql
 

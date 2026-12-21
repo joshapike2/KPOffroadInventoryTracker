@@ -2,7 +2,7 @@
 {% block title %}Share stock{% endblock %}
 {% block content %}
 <h1>Share one stock count</h1>
-<p class="muted">These items will have one shared count. Selling, receiving or building any of them changes it for all of them. Linked products also share one parts list and set of sub-variations. If more than one has a parts list, the item you choose below keeps its list and the others' are dropped.</p>
+<p class="muted">These items will have one shared count. Selling, receiving or building any of them changes it for all of them. Linked products also share one parts list and set of sub-variations. If their setups differ, you'll see what would be deleted before anything changes.</p>
 <form method="post" action="{{ url_for('views.items_link') }}" class="panel">
   <h2>Whose count should the group keep?</h2>
   <div class="table-wrap"><table>

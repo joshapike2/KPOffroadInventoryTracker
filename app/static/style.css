@@ -65,3 +65,9 @@ button.link { border: 0; background: none; color: var(--muted); padding: 6px 10p
 code { background: var(--bg); padding: 1px 5px; border-radius: 4px; font-size: .88em; word-break: break-all; }
 .login { max-width: 340px; margin: 12vh auto; }
 details summary { cursor: pointer; color: var(--muted); }
+@media print {
+  .top, .banner, .no-print, .flash { display: none !important; }
+  body { background: #fff; color: #000; }
+  .panel, .stat { border-color: #bbb; break-inside: avoid; }
+  a { color: inherit; }
+}

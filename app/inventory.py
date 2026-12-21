@@ -111,6 +111,55 @@ def _move_option_sets(item, source):
             option_set.product = source  # moves it between the two collections
 
 
+def _set_signature(option_set):
+    return (
+        frozenset((p.component_id, p.quantity) for p in option_set.parts),
+        frozenset(
+            (w.option_name.strip().lower(), w.option_value.strip().lower(), w.replace_id, w.with_id, w.quantity)
+            for w in option_set.swaps
+        ),
+    )
+
+
+def _parts_signature(lines):
+    return frozenset((l.component_id, l.quantity) for l in lines)
+
+
+def link_losses(joining, target_name, target_sets, target_parts):
+    """What linking would throw away, worked out without changing anything.
+
+    `joining` are the items whose own setup merges into the target group, in the
+    order link_stock handles them; the target group currently has `target_sets`
+    and `target_parts`. Mirrors _move_option_sets and _move_parts_list: the first
+    setup for a choice (or the first parts list) wins, later ones are deleted.
+    Setups identical to the one kept lose nothing and aren't listed.
+
+    Returns [{"item", "sets": [(label, kept_from)], "parts": [text], "parts_from"}],
+    all plain strings.
+    """
+    group_sets = [(s, target_name) for s in target_sets]
+    kept_parts = (target_name, list(target_parts)) if target_parts else None
+    out = []
+    for item in joining:
+        lost_sets = []
+        for s in item.option_sets:
+            match = next(((g, owner) for g, owner in group_sets if s.same_choice(g)), None)
+            if match is None:
+                group_sets.append((s, item.name))  # moves into the group
+            elif _set_signature(s) != _set_signature(match[0]):
+                lost_sets.append((s.label, match[1]))
+        lost_parts, parts_from = [], None
+        if item.components:
+            if kept_parts is None:
+                kept_parts = (item.name, list(item.components))  # becomes the group's list
+            elif _parts_signature(item.components) != _parts_signature(kept_parts[1]):
+                lost_parts = [f"{l.quantity} × {l.component.name}" for l in item.components]
+                parts_from = kept_parts[0]
+        if lost_sets or lost_parts:
+            out.append({"item": item.name, "sets": lost_sets, "parts": lost_parts, "parts_from": parts_from})
+    return out
+
+
 def _move_parts_list(item, source):
     """A group shares one parts list and made-to-order setting, kept on the item
     holding the count. If the group has no list yet it takes `item`'s; otherwise
@@ -189,19 +238,28 @@ def build(item, qty, note=None):
     change_stock(item, qty, "build", note=note)
 
 
-def _deduct_for_sale(item, qty, order_id, order_name):
+def sale_uses(item, qty, properties):
+    """What selling `qty` of `item` with these options takes from stock.
+
+    Returns ([(item_to_take, count, why)], match). `why` describes the reason
+    (None when the product itself is taken). `match` is None for products
+    without sub-variations; otherwise the labels of the sub-variations used,
+    joined with "; ", and "" if none matched (so nothing is taken).
+    Used both for sales and for the Part Picker, so they always agree.
+    """
+    if item.has_sub_variations:
+        uses, labels = [], []
+        for option_set in item.sub_variations:
+            if option_set.matches(properties) is None:
+                continue
+            parts, swaps = option_set.effective_parts(properties)
+            label = option_set.label + "".join(f" + {l}" for l in dict.fromkeys(s.label for s in swaps))
+            labels.append(label)
+            uses += [(component, per_unit * qty, label) for component, per_unit in parts]
+        return uses, "; ".join(labels)
     if item.is_made_to_order and item.parts_list:
-        for line in item.parts_list:
-            change_stock(
-                line.component,
-                -line.quantity * qty,
-                "sale",
-                order_id=order_id,
-                reference=order_name,
-                note=f"{qty} x {item.name} (made to order)",
-            )
-    else:
-        change_stock(item, -qty, "sale", order_id=order_id, reference=order_name)
+        return [(line.component, line.quantity * qty, "made to order") for line in item.parts_list], None
+    return [(item, qty, None)], None
 
 
 def find_item(variant_id, sku):
@@ -252,26 +310,18 @@ def apply_order(order, source="webhook"):
         )
         if item is None or not item.tracked or qty <= 0:
             continue
-        if item.has_sub_variations:
-            # Stock comes only from the matching sub-variations' parts.
-            matched = [s for s in item.sub_variations if s.matches(props) is not None]
-            labels = []
-            for option_set in matched:
-                parts, swaps = option_set.effective_parts(props)
-                label = option_set.label + "".join(f" + {l}" for l in dict.fromkeys(s.label for s in swaps))
-                labels.append(label)
-                for component, per_unit in parts:
-                    change_stock(
-                        component,
-                        -per_unit * qty,
-                        "sale",
-                        order_id=order_id,
-                        reference=name,
-                        note=f"{qty} x {item.name} ({label})",
-                    )
-            record.lines[-1].option_match = "; ".join(labels)[:500]
-        else:
-            _deduct_for_sale(item, qty, order_id, name)
+        uses, match = sale_uses(item, qty, props)
+        for taken, count, why in uses:
+            change_stock(
+                taken,
+                -count,
+                "sale",
+                order_id=order_id,
+                reference=name,
+                note=f"{qty} x {item.name} ({why})" if why else None,
+            )
+        if match is not None:
+            record.lines[-1].option_match = match[:500]
         applied += 1
     record.lines_applied = applied
     db.session.commit()

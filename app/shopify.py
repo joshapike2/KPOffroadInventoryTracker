@@ -195,6 +195,52 @@ class ShopifyClient:
                 return out
             cursor = page["pageInfo"]["endCursor"]
 
+    def unfulfilled_orders(self):
+        """Open orders with something still to ship, oldest first. Each line's
+        quantity is what's left to fulfil; fully shipped lines are left out."""
+        query = """
+        query($cursor: String) {
+          orders(first: 50, after: $cursor, query: "status:open", sortKey: CREATED_AT) {
+            pageInfo { hasNextPage endCursor }
+            nodes {
+              id name createdAt cancelledAt displayFulfillmentStatus
+              lineItems(first: 100) {
+                nodes { name sku unfulfilledQuantity variant { id } customAttributes { key value } }
+              }
+            }
+          }
+        }"""
+        cursor, out = None, []
+        while True:
+            page = self.graphql(query, {"cursor": cursor})["orders"]
+            for n in page["nodes"]:
+                if n["cancelledAt"]:
+                    continue
+                lines = [
+                    {
+                        "name": li.get("name"),
+                        "quantity": li["unfulfilledQuantity"],
+                        "sku": li["sku"],
+                        "variant_id": gid_number((li.get("variant") or {}).get("id")),
+                        "properties": li.get("customAttributes") or [],
+                    }
+                    for li in n["lineItems"]["nodes"]
+                    if li["unfulfilledQuantity"] > 0
+                ]
+                if lines:
+                    out.append(
+                        {
+                            "id": gid_number(n["id"]),
+                            "name": n["name"],
+                            "created_at": n["createdAt"],
+                            "status": n["displayFulfillmentStatus"],
+                            "line_items": lines,
+                        }
+                    )
+            if not page["pageInfo"]["hasNextPage"]:
+                return out
+            cursor = page["pageInfo"]["endCursor"]
+
     # ---- order notifications ------------------------------------------------
 
     def register_webhook(self, topic, url):

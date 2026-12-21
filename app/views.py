@@ -225,6 +225,31 @@ def _form_context(item):
     }
 
 
+def _link_warning(item, form):
+    """What saving the 'Shares stock with' list would throw away (see
+    inventory.link_losses). Empty if nothing would be lost or it's confirmed."""
+    if "share_present" not in form or form.get("confirm_link"):
+        return []
+    wanted = {i for i in (_int(v, None) for v in form.getlist("share_ids")) if i and i != item.id}
+    current = {i.id for i in item.stock_group if i.id != item.id}
+    new_ids = wanted - current
+    if not new_ids:
+        return []  # only unlinking: each item keeps a copy of the group's setup
+    root = item.stock_root
+    # Same as _apply_links: if the item holding the count is dropped, this item takes over.
+    target = item if root.id != item.id and root.id not in wanted else root
+    rows = db.session.scalars(select(Item).where(Item.id.in_(new_ids))).all()
+    joining = sorted({i.stock_root for i in rows if i.stock_root.id != root.id}, key=lambda i: i.id)
+    return inventory.link_losses(joining, target.name, item.sub_variations, item.parts_list)
+
+
+def _confirm_link_page(losses, action):
+    """Undo the unsaved changes and ask before linking. The form is re-sent as is."""
+    db.session.rollback()
+    fields = [(k, v) for k, v in request.form.items(multi=True) if k != "confirm_link"]
+    return render_template("link_warning.html", losses=losses, action=action, fields=fields)
+
+
 def _apply_links(item, form):
     """Handle the 'Shares stock with' list. Returns a message or None."""
     if "share_present" not in form:
@@ -285,6 +310,9 @@ def item_new():
             flash("That SKU or Shopify variant is already used by another item.", "error")
             return render_template("item_form.html", **_form_context(item))
         _fill_bom(item, request.form)
+        losses = _link_warning(item, request.form)
+        if losses:
+            return _confirm_link_page(losses, url_for("views.item_new"))
         start = _int(request.form.get("on_hand"))
         if start:
             inventory.change_stock(item, start, "count", note="Starting quantity")
@@ -306,6 +334,9 @@ def item_edit(item_id):
             return redirect(url_for("views.item_edit", item_id=item_id))
         try:
             _fill_bom(item, request.form)
+            losses = _link_warning(item, request.form)
+            if losses:
+                return _confirm_link_page(losses, url_for("views.item_edit", item_id=item_id))
             link_msg = _apply_links(item, request.form)
             db.session.commit()
         except IntegrityError:
@@ -458,6 +489,12 @@ def items_link():
     source = source.stock_root
     # Already-linked items bring their whole group along.
     joining = sorted({i.stock_root for i in rows}, key=lambda i: i.id)
+    if not request.form.get("confirm_link"):
+        losses = inventory.link_losses(
+            [j for j in joining if j.id != source.id], source.name, source.option_sets, source.components
+        )
+        if losses:
+            return _confirm_link_page(losses, url_for("views.items_link"))
     inventory.link_stock(joining, source, add_counts=request.form.get("mode") == "add")
     db.session.commit()
     flash(f"{len(rows)} items now share one stock count ({source.on_hand} on hand).", "ok")
@@ -780,6 +817,66 @@ def option_set_delete(item_id, set_id):
         db.session.commit()
         flash(f"Removed sub-variation {label}.", "ok")
     return redirect(url_for("views.item_detail", item_id=item_id) + "#options")
+
+
+# ---- part picker ------------------------------------------------------------
+
+
+def _pick_list(orders):
+    """Work out what to grab for these (unfulfilled) orders.
+
+    Returns (to_grab, kits, rows): `to_grab` is [{"item", "qty", "orders"}] for
+    every part or product to pull; `kits` counts each product + sub-variation
+    combination (like the kit column of a pick sheet); `rows` is one entry per
+    order line with what it needs, or why nothing is listed for it.
+    """
+    to_grab, kits, rows = {}, {}, []
+    for order in orders:
+        for line in order["line_items"]:
+            qty = int(line.get("quantity") or 0)
+            props = inventory.clean_properties(line.get("properties"))
+            item = inventory.find_item(line.get("variant_id"), line.get("sku"))
+            row = {"order": order, "title": line.get("name") or "", "qty": qty, "props": props,
+                   "item": item, "uses": [], "match": None, "status": "ok"}
+            rows.append(row)
+            if item is None:
+                row["status"] = "unknown"
+                continue
+            if not item.tracked:
+                row["status"] = "dropship"
+                continue
+            uses, match = inventory.sale_uses(item, qty, props)
+            row["uses"], row["match"] = [(t, n) for t, n, _why in uses], match
+            if match == "":
+                row["status"] = "nomatch"
+            kit_key = (item.name, "(no sub-variation matched)" if match == "" else match or "")
+            kits[kit_key] = kits.get(kit_key, 0) + qty
+            for taken, count, _why in uses:
+                entry = to_grab.setdefault(taken.id, {"item": taken, "qty": 0, "orders": []})
+                entry["qty"] += count
+                if order["name"] not in entry["orders"]:
+                    entry["orders"].append(order["name"])
+    grab = sorted(to_grab.values(), key=lambda e: (e["item"].kind != "part", e["item"].name.lower()))
+    kit_rows = sorted(((name, match, n) for (name, match), n in kits.items()), key=lambda k: (k[0].lower(), k[1]))
+    return grab, kit_rows, rows
+
+
+@bp.get("/picker")
+def picker():
+    try:
+        orders = ShopifyClient.from_config().unfulfilled_orders()
+    except ShopifyError as e:
+        flash(f"Couldn't load orders from Shopify: {e}", "error")
+        orders = None
+    grab, kits, rows = _pick_list(orders or [])
+    return render_template(
+        "picker.html",
+        orders=orders,
+        grab=grab,
+        kits=kits,
+        rows=rows,
+        loaded_at=datetime.now(timezone.utc),
+    )
 
 
 # ---- activity ---------------------------------------------------------------

@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block title %}Check before linking{% endblock %}
+{% block content %}
+<h1>Check before linking</h1>
+<div class="flash error">Linked products share one set of sub-variations and one parts list. Linking these would <b>delete</b> the setups below and use another item's instead. Unlinking later doesn't bring them back: each item gets a copy of the group's setup.</div>
+
+<section class="panel">
+  <div class="table-wrap"><table>
+    <tr><th>Item</th><th>Would lose</th><th>Would use instead</th></tr>
+    {% for loss in losses %}
+      {% for label, kept_from in loss.sets %}
+      <tr><td>{{ loss.item }}</td><td>Its sub-variation <b>{{ label }}</b></td><td>{{ kept_from }}'s version</td></tr>
+      {% endfor %}
+      {% if loss.parts %}
+      <tr><td>{{ loss.item }}</td><td>Its parts list: {{ loss.parts|join(', ') }}</td><td>{{ loss.parts_from }}'s parts list</td></tr>
+      {% endif %}
+    {% endfor %}
+  </table></div>
+  <p class="small muted">Only setups that differ are listed. If these items shouldn't share stock, go back and change which items you picked.</p>
+  <form method="post" action="{{ action }}" class="actions">
+    {% for name, value in fields %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}
+    <input type="hidden" name="confirm_link" value="1">
+    <a class="btn primary" href="javascript:history.back()">Go back</a>
+    <button class="danger">Link anyway and delete these</button>
+  </form>
+</section>
+{% endblock %}

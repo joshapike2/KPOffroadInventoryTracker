@@ -1,0 +1,106 @@
+{% extends "base.html" %}
+{% block title %}Part Picker{% endblock %}
+{% block content %}
+<div class="head">
+  <h1>Part Picker</h1>
+  <div class="actions no-print">
+    <a class="btn" href="{{ url_for('views.picker') }}">Refresh</a>
+    <button type="button" onclick="window.print()">Print</button>
+  </div>
+</div>
+
+{% if orders is none %}
+<p class="muted">The pick list needs Shopify. Check the connection on the <a href="{{ url_for('views.shopify') }}">Shopify</a> page.</p>
+{% elif not orders %}
+<section class="panel"><p class="muted">Nothing to pick: every open order in Shopify has been fulfilled.</p></section>
+{% else %}
+{% set problems = rows|selectattr('status', 'in', ['unknown', 'nomatch'])|list %}
+<div class="stats">
+  <div class="stat"><b>{{ orders|length }}</b><span>unfulfilled order{{ 's' if orders|length != 1 }}</span></div>
+  <div class="stat"><b>{{ kits|sum(attribute=2) }}</b><span>items to pack</span></div>
+  <div class="stat"><b>{{ grab|length }}</b><span>different things to grab</span></div>
+  {% if problems %}<div class="stat"><b class="neg-t">{{ problems|length }}</b><span>lines to check (see below)</span></div>{% endif %}
+</div>
+<p class="small muted">From Shopify, {{ loaded_at|when }}. Fulfilled orders drop off the list. Quantities only count what's still unfulfilled.</p>
+
+<section class="panel">
+  <h2>To grab</h2>
+  <div class="table-wrap"><table id="grab">
+    <tr><th style="width:1%">Got</th><th>Part</th><th>Bin</th><th class="num">Grab</th><th class="num">On hand</th><th>For orders</th></tr>
+    {% for g in grab %}
+    {% set i = g.item %}
+    <tr>
+      <td><input type="checkbox" class="got" aria-label="Got {{ i.name }}"></td>
+      <td><a href="{{ url_for('views.item_detail', item_id=i.id) }}">{{ i.name }}</a>{% if i.kind == 'product' %} <span class="pill">product</span>{% endif %}</td>
+      <td class="small">{{ i.location or '' }}</td>
+      <td class="num"><b>{{ g.qty }}</b></td>
+      <td class="num">{% if i.on_hand < 0 %}<span class="pill neg" title="Short: the app's count is below zero">{{ i.on_hand }}</span>{% else %}{{ i.on_hand }}{% endif %}</td>
+      <td class="small muted">{{ g.orders|join(', ') }}</td>
+    </tr>
+    {% endfor %}
+  </table></div>
+  <p class="small muted">"On hand" is the app's count, which already has these orders taken off, so a negative number means you're short. Ticking "Got" just helps you keep your place on this screen; it isn't saved.</p>
+</section>
+
+<div class="grid">
+  <section class="panel">
+    <h2>Kits and items to pack</h2>
+    <div class="table-wrap"><table>
+      <tr><th>Product</th><th>Options</th><th class="num">Qty</th></tr>
+      {% for name, match, n in kits %}
+      <tr><td>{{ name }}</td><td class="small">{{ match }}</td><td class="num">{{ n }}</td></tr>
+      {% endfor %}
+    </table></div>
+  </section>
+
+  <section class="panel">
+    <h2>Not on the pick list</h2>
+    {% set skipped = rows|rejectattr('status', 'equalto', 'ok')|list %}
+    {% if skipped %}
+    <ul class="small">
+      {% for r in skipped %}
+      <li><b>{{ r.order.name }}</b> · {{ r.qty }} × {{ r.title }}:
+        {% if r.status == 'unknown' %}<span class="pill neg">not in the app</span> add it on the Items page or import it from Shopify
+        {% elif r.status == 'nomatch' %}<span class="pill neg">no sub-variation matched</span> check its options below
+        {% else %}<span class="pill low">drop-ship</span>{% endif %}</li>
+      {% endfor %}
+    </ul>
+    {% else %}
+    <p class="small muted">Every line is covered.</p>
+    {% endif %}
+  </section>
+</div>
+
+<section class="panel">
+  <h2>By order</h2>
+  <div class="table-wrap"><table>
+    <tr><th>Order</th><th>Item</th><th>Options chosen</th><th>Uses</th></tr>
+    {% for r in rows %}
+    <tr>
+      <td><b>{{ r.order.name }}</b><div class="small muted">{{ r.order.created_at[:10] }}{% if r.order.status == 'PARTIALLY_FULFILLED' %} · partly fulfilled{% endif %}</div></td>
+      <td>{{ r.qty }} × {{ r.title }}</td>
+      <td class="small">{% for n, v in r.props %}{{ n }}: {{ v }}<br>{% endfor %}</td>
+      <td class="small">
+        {% if r.status == 'unknown' %}<span class="pill neg">not in the app</span>
+        {% elif r.status == 'dropship' %}<span class="pill low">drop-ship</span>
+        {% elif r.status == 'nomatch' %}<span class="pill neg">no sub-variation matched</span>
+        {% else %}
+          {% if r.match %}<div class="muted">{{ r.match }}</div>{% endif %}
+          {% for t, n in r.uses %}{{ n }} × {{ t.name }}{{ ', ' if not loop.last }}{% endfor %}
+        {% endif %}
+      </td>
+    </tr>
+    {% endfor %}
+  </table></div>
+</section>
+{% endif %}
+
+<script>
+  document.querySelectorAll('#grab .got').forEach(function (box) {
+    box.addEventListener('change', function () {
+      box.closest('tr').style.opacity = box.checked ? '0.45' : '';
+      box.closest('tr').style.textDecoration = box.checked ? 'line-through' : '';
+    });
+  });
+</script>
+{% endblock %}
