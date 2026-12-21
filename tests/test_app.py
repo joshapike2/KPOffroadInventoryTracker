@@ -746,39 +746,91 @@ def test_part_picker(app, client, monkeypatch):
     assert "not in the app" in page and "no sub-variation matched" in page and "drop-ship" in page
     assert "<td class=\"small\">A1</td>" in page
 
-    orders.clear()
-    assert "Nothing to pick" in client.get("/picker").data.decode()
+    # Ready-for-pickup orders are listed separately and left off the pick list.
+    orders.append({"id": "3", "name": "#1402", "created_at": "2026-12-21T11:00:00Z", "status": "UNFULFILLED",
+                   "line_items": [], "ready_for_pickup": [line("703", 3)]})
+    page = client.get("/picker").data.decode()
+    assert "Ready for pickup" in page and "<b>#1402</b> · 3 × variant 703" in page
+    assert "<b>2</b></td>" in page  # still 2 shirts to grab, not 5
+    assert "<b>2</b><span>unfulfilled orders" in page
+
+    del orders[:2]
+    page = client.get("/picker").data.decode()
+    assert "Nothing to pick" in page and "or is ready for pickup" in page and "#1402" in page
+
+
+def _li(n, name, qty, variant=None):
+    return {"id": f"gid://shopify/LineItem/{n}", "name": name, "sku": None, "unfulfilledQuantity": qty,
+            "variant": {"id": f"gid://shopify/ProductVariant/{variant}"} if variant else None,
+            "customAttributes": [{"key": "Kit", "value": "Cam Tabs Only"}] if variant else []}
+
+
+def _fo(status, method, *lines):
+    return {"status": status, "deliveryMethod": {"methodType": method},
+            "lineItems": {"nodes": [{"remainingQuantity": q, "lineItem": {"id": f"gid://shopify/LineItem/{n}"}}
+                                    for n, q in lines]}}
+
+
+def _order(n, *lines, fos=None, cancelled=None):
+    node = {"id": f"gid://shopify/Order/{n}", "name": f"#{n}", "createdAt": "2026-12-21T00:00:00Z",
+            "cancelledAt": cancelled, "displayFulfillmentStatus": "UNFULFILLED", "lineItems": {"nodes": list(lines)}}
+    if fos is not None:
+        node["fulfillmentOrders"] = {"nodes": fos}
+    return node
 
 
 def test_unfulfilled_orders_from_shopify(app, monkeypatch):
     from app import shopify
 
-    node = {
-        "id": "gid://shopify/Order/5", "name": "#1500", "createdAt": "2026-12-21T00:00:00Z", "cancelledAt": None,
-        "displayFulfillmentStatus": "PARTIALLY_FULFILLED",
-        "lineItems": {"nodes": [
-            {"name": "Kit", "sku": "K", "unfulfilledQuantity": 2, "variant": {"id": "gid://shopify/ProductVariant/9"},
-             "customAttributes": [{"key": "Kit", "value": "Cam Tabs Only"}]},
-            {"name": "Shipped already", "sku": None, "unfulfilledQuantity": 0, "variant": None, "customAttributes": []},
-        ]},
-    }
-    done = dict(node, id="gid://shopify/Order/6", lineItems={"nodes": [node["lineItems"]["nodes"][1]]})
-    cancelled = dict(node, id="gid://shopify/Order/7", cancelledAt="2026-12-21T01:00:00Z")
+    nodes = [
+        # Shipping order: one line left to pick, one already shipped.
+        _order(1500, _li(1, "Kit", 2, variant=9), _li(2, "Shipped already", 0),
+               fos=[_fo("OPEN", "SHIPPING", (1, 2))]),
+        # Pickup marked Ready for pickup (Shopify: pickup fulfillment order in progress).
+        _order(1501, _li(3, "Brake Lines", 12), fos=[_fo("IN_PROGRESS", "PICK_UP", (3, 12))]),
+        # Pickup not marked ready yet: still to pick.
+        _order(1502, _li(4, "Bump Stops", 2), fos=[_fo("OPEN", "PICK_UP", (4, 2))]),
+        # Partly ready: 1 of 3 still to pick.
+        _order(1503, _li(5, "Stickers", 3), fos=[_fo("IN_PROGRESS", "PICK_UP", (5, 2)), _fo("OPEN", "PICK_UP", (5, 1))]),
+        _order(1504, _li(6, "Done", 0), fos=[]),
+        _order(1505, _li(7, "Kit", 1, variant=9), cancelled="2026-12-21T01:00:00Z", fos=[]),
+    ]
     sent = []
 
     class Reply:
         status_code = 200
 
         def json(self):
-            return {"data": {"orders": {"pageInfo": {"hasNextPage": False, "endCursor": None},
-                                        "nodes": [node, done, cancelled]}}}
+            return {"data": {"orders": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": nodes}}}
 
     monkeypatch.setattr(shopify.requests, "post", lambda url, **kw: sent.append(kw["json"]["query"]) or Reply())
-    got = shopify.ShopifyClient.from_config().unfulfilled_orders()
-    assert [o["name"] for o in got] == ["#1500"]
-    assert got[0]["line_items"] == [{"name": "Kit", "quantity": 2, "sku": "K", "variant_id": "9",
-                                     "properties": [{"key": "Kit", "value": "Cam Tabs Only"}]}]
-    assert "mutation" not in sent[0]
+    got = {o["name"]: o for o in shopify.ShopifyClient.from_config().unfulfilled_orders()}
+    assert list(got) == ["#1500", "#1501", "#1502", "#1503"]
+    assert got["#1500"]["line_items"] == [{"name": "Kit", "quantity": 2, "sku": None, "variant_id": "9",
+                                           "properties": [{"key": "Kit", "value": "Cam Tabs Only"}]}]
+    assert (got["#1501"]["line_items"], [l["quantity"] for l in got["#1501"]["ready_for_pickup"]]) == ([], [12])
+    assert ([l["quantity"] for l in got["#1502"]["line_items"]], got["#1502"]["ready_for_pickup"]) == ([2], [])
+    assert [l["quantity"] for l in got["#1503"]["line_items"]] == [1]
+    assert [l["quantity"] for l in got["#1503"]["ready_for_pickup"]] == [2]
+    assert not any(o["pickup_unknown"] for o in got.values())
+    assert "fulfillmentOrders" in sent[0] and "mutation" not in sent[0]
+
+    # Without permission to read fulfillment orders, everything is listed and flagged.
+    sent.clear()
+
+    def refuse_then_answer(url, **kw):
+        sent.append(kw["json"]["query"])
+        if "fulfillmentOrders" in kw["json"]["query"]:
+            class Denied(Reply):
+                def json(self):
+                    return {"errors": [{"message": "Access denied for fulfillmentOrders field."}]}
+            return Denied()
+        return Reply()
+
+    monkeypatch.setattr(shopify.requests, "post", refuse_then_answer)
+    got = {o["name"]: o for o in shopify.ShopifyClient.from_config().unfulfilled_orders()}
+    assert len(sent) == 2 and all(o["pickup_unknown"] for o in got.values())
+    assert [l["quantity"] for l in got["#1501"]["line_items"]] == [12]
 
 
 def test_old_option_rules_become_sub_variations(tmp_path):

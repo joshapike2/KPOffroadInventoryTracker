@@ -195,39 +195,72 @@ class ShopifyClient:
                 return out
             cursor = page["pageInfo"]["endCursor"]
 
-    def unfulfilled_orders(self):
-        """Open orders with something still to ship, oldest first. Each line's
-        quantity is what's left to fulfil; fully shipped lines are left out."""
-        query = """
+    _OPEN_ORDERS = """
         query($cursor: String) {
-          orders(first: 50, after: $cursor, query: "status:open", sortKey: CREATED_AT) {
+          orders(first: 25, after: $cursor, query: "status:open", sortKey: CREATED_AT) {
             pageInfo { hasNextPage endCursor }
             nodes {
               id name createdAt cancelledAt displayFulfillmentStatus
               lineItems(first: 100) {
-                nodes { name sku unfulfilledQuantity variant { id } customAttributes { key value } }
+                nodes { id name sku unfulfilledQuantity variant { id } customAttributes { key value } }
               }
+              %s
             }
           }
         }"""
+    _PICKUPS = """
+              fulfillmentOrders(first: 5) {
+                nodes { status deliveryMethod { methodType }
+                        lineItems(first: 100) { nodes { remainingQuantity lineItem { id } } } }
+              }"""
+
+    def unfulfilled_orders(self):
+        """Open orders with something still to pick, oldest first.
+
+        Each line's quantity is what's left to fulfil, minus anything already
+        marked Ready for pickup (Shopify shows that as a pickup fulfillment
+        order "in progress"). Those go in "ready_for_pickup" instead. If the app
+        can't read fulfillment orders, pickups can't be told apart and every
+        order has "pickup_unknown" set.
+        """
+        try:
+            return self._unfulfilled_orders(with_pickups=True)
+        except ShopifyError as e:
+            if "fulfillmentOrders" not in str(e):
+                raise
+            return self._unfulfilled_orders(with_pickups=False)
+
+    def _unfulfilled_orders(self, with_pickups):
+        query = self._OPEN_ORDERS % (self._PICKUPS if with_pickups else "")
         cursor, out = None, []
         while True:
             page = self.graphql(query, {"cursor": cursor})["orders"]
             for n in page["nodes"]:
                 if n["cancelledAt"]:
                     continue
-                lines = [
-                    {
+                ready = {}  # line item id -> quantity ready for pickup
+                fos = (n.get("fulfillmentOrders") or {}).get("nodes", []) if with_pickups else []
+                for fo in fos:
+                    method = (fo.get("deliveryMethod") or {}).get("methodType")
+                    if method == "PICK_UP" and fo["status"] == "IN_PROGRESS":
+                        for fli in fo["lineItems"]["nodes"]:
+                            key = fli["lineItem"]["id"]
+                            ready[key] = ready.get(key, 0) + fli["remainingQuantity"]
+                lines, ready_lines = [], []
+                for li in n["lineItems"]["nodes"]:
+                    left = li["unfulfilledQuantity"]
+                    done = min(left, ready.get(li["id"], 0))
+                    line = {
                         "name": li.get("name"),
-                        "quantity": li["unfulfilledQuantity"],
                         "sku": li["sku"],
                         "variant_id": gid_number((li.get("variant") or {}).get("id")),
                         "properties": li.get("customAttributes") or [],
                     }
-                    for li in n["lineItems"]["nodes"]
-                    if li["unfulfilledQuantity"] > 0
-                ]
-                if lines:
+                    if left - done > 0:
+                        lines.append(dict(line, quantity=left - done))
+                    if done > 0:
+                        ready_lines.append(dict(line, quantity=done))
+                if lines or ready_lines:
                     out.append(
                         {
                             "id": gid_number(n["id"]),
@@ -235,6 +268,8 @@ class ShopifyClient:
                             "created_at": n["createdAt"],
                             "status": n["displayFulfillmentStatus"],
                             "line_items": lines,
+                            "ready_for_pickup": ready_lines,
+                            "pickup_unknown": not with_pickups,
                         }
                     )
             if not page["pageInfo"]["hasNextPage"]:

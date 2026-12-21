@@ -864,14 +864,18 @@ def _pick_list(orders):
 @bp.get("/picker")
 def picker():
     try:
-        orders = ShopifyClient.from_config().unfulfilled_orders()
+        fetched = ShopifyClient.from_config().unfulfilled_orders()
     except ShopifyError as e:
         flash(f"Couldn't load orders from Shopify: {e}", "error")
-        orders = None
+        fetched = None
+    orders = [o for o in fetched if o["line_items"]] if fetched is not None else None
+    ready = [o for o in fetched or [] if o.get("ready_for_pickup")]
     grab, kits, rows = _pick_list(orders or [])
     return render_template(
         "picker.html",
         orders=orders,
+        ready=ready,
+        pickup_unknown=any(o.get("pickup_unknown") for o in fetched or []),
         grab=grab,
         kits=kits,
         rows=rows,

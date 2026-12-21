@@ -12,7 +12,7 @@
 {% if orders is none %}
 <p class="muted">The pick list needs Shopify. Check the connection on the <a href="{{ url_for('views.shopify') }}">Shopify</a> page.</p>
 {% elif not orders %}
-<section class="panel"><p class="muted">Nothing to pick: every open order in Shopify has been fulfilled.</p></section>
+<section class="panel"><p class="muted">Nothing to pick: every open order in Shopify has been fulfilled{% if ready %} or is ready for pickup{% endif %}.</p></section>
 {% else %}
 {% set problems = rows|selectattr('status', 'in', ['unknown', 'nomatch'])|list %}
 <div class="stats">
@@ -21,7 +21,8 @@
   <div class="stat"><b>{{ grab|length }}</b><span>different things to grab</span></div>
   {% if problems %}<div class="stat"><b class="neg-t">{{ problems|length }}</b><span>lines to check (see below)</span></div>{% endif %}
 </div>
-<p class="small muted">From Shopify, {{ loaded_at|when }}. Fulfilled orders drop off the list. Quantities only count what's still unfulfilled.</p>
+<p class="small muted">From Shopify, {{ loaded_at|when }}. Fulfilled orders, and pickups marked Ready for pickup, drop off the list. Quantities only count what's still unfulfilled.</p>
+{% if pickup_unknown %}<div class="flash error">The app can't see which pickup orders are marked Ready for pickup, so they're all included. Give the app the <code>read_merchant_managed_fulfillment_orders</code> permission in the Shopify Dev Dashboard.</div>{% endif %}
 
 <section class="panel">
   <h2>To grab</h2>
@@ -92,6 +93,18 @@
     </tr>
     {% endfor %}
   </table></div>
+</section>
+{% endif %}
+
+{% if ready %}
+<section class="panel">
+  <h2>Ready for pickup <span class="pill on">already picked</span></h2>
+  <p class="small muted">Marked Ready for pickup in Shopify, so they're left off the pick list. They drop off here once they're picked up and fulfilled.</p>
+  <ul class="small">
+    {% for o in ready %}
+    <li><b>{{ o.name }}</b> · {% for l in o.ready_for_pickup %}{{ l.quantity }} × {{ l.name }}{{ ', ' if not loop.last }}{% endfor %}</li>
+    {% endfor %}
+  </ul>
 </section>
 {% endif %}
 
