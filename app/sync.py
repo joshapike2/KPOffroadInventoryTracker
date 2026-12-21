@@ -36,7 +36,7 @@ def pushable(items):
         and i.shopify_inventory_item_id
         and i.tracked
         and not i.has_sub_variations  # tracked only in this app, never sent to Shopify
-        and (i.parts_based or not i.made_to_order)
+        and (i.parts_based or not i.is_made_to_order)
     ]
 
 

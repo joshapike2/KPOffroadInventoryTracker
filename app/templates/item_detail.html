@@ -7,7 +7,7 @@
     <h1 style="margin-bottom:4px">{{ item.name }}</h1>
     <div class="small muted">
       {{ item.kind|capitalize }}{% if item.sku %} · SKU {{ item.sku }}{% endif %}{% if item.brand %} · {{ item.brand.name }}{% endif %}{% if item.location %} · Bin {{ item.location }}{% endif %}
-      {% if item.made_to_order %}<span class="pill">made to order</span>{% endif %}
+      {% if item.is_made_to_order %}<span class="pill">made to order</span>{% endif %}
       {% if item.shopify_variant_id %}<span class="pill on">linked to Shopify</span>{% endif %}
       {% if item.archived %}<span class="pill">archived</span>{% elif not item.tracked %}<span class="pill low">drop-shipped, not tracked</span>{% endif %}
     </div>
@@ -18,13 +18,14 @@
   </div>
 </div>
 
-{% if item.stock_source %}
-<div class="flash ok">Shares stock with <a href="{{ url_for('views.item_detail', item_id=item.stock_source_id) }}"><b>{{ item.stock_source.name }}</b></a>. Changes here change the shared count, and its reorder point applies.
-  <form class="inline" method="post" action="{{ url_for('views.item_unlink', item_id=item.id) }}"><button class="link small">Unlink</button></form></div>
-{% elif item.sharers %}
-<div class="flash ok">This count is shared with:
-  {% for s in item.sharers %}<a href="{{ url_for('views.item_detail', item_id=s.id) }}">{{ s.name }}</a>
-  <form class="inline" method="post" action="{{ url_for('views.item_unlink', item_id=s.id) }}"><input type="hidden" name="back" value="{{ url_for('views.item_detail', item_id=item.id) }}"><button class="link small" title="Give {{ s.name }} its own count">unlink</button></form>{{ ' · ' if not loop.last }}{% endfor %}
+{% set group = item.stock_group %}
+{% if group|length > 1 %}
+<div class="flash ok">Shares stock with {{ group|length - 1 }} other item{{ 's' if group|length > 2 }}:
+  {% for s in group if s.id != item.id %}<a href="{{ url_for('views.item_detail', item_id=s.id) }}">{{ s.name }}</a>
+  {%- if s.stock_source_id %} <form class="inline" method="post" action="{{ url_for('views.item_unlink', item_id=s.id) }}"><input type="hidden" name="back" value="{{ url_for('views.item_detail', item_id=item.id) }}"><button class="link small" title="Give {{ s.name }} its own count">unlink</button></form>{% endif %}{{ ' · ' if not loop.last }}{% endfor %}
+  <div class="small muted">Changes to the count{% if item.kind == 'product' %}, parts list or sub-variations{% endif %} on any of these apply to all of them.
+    {% if item.stock_source %}The reorder point set on {{ item.stock_source.name }} applies.
+    <form class="inline" method="post" action="{{ url_for('views.item_unlink', item_id=item.id) }}"><button class="link small">Unlink this item</button></form>{% endif %}</div>
 </div>
 {% endif %}
 
@@ -54,7 +55,7 @@
       <div><label>Action</label>
         <select name="action">
           <option value="receive">Receive (add)</option>
-          {% if item.components %}<option value="build">Build (uses parts)</option>{% endif %}
+          {% if item.parts_list %}<option value="build">Build (uses parts)</option>{% endif %}
           <option value="remove">Remove (damaged, used…)</option>
           <option value="count">Set count to</option>
         </select></div>
@@ -68,10 +69,10 @@
   {% if item.kind == 'product' and not item.has_sub_variations %}
   <section class="panel">
     <h2>Parts list</h2>
-    <p class="small muted">{% if item.made_to_order %}When this sells, these parts are used up.{% else %}When you build this, these parts are used up. Sales take from finished stock.{% endif %}</p>
+    <p class="small muted">{% if item.is_made_to_order %}When this sells, these parts are used up.{% else %}When you build this, these parts are used up. Sales take from finished stock.{% endif %}{% if group|length > 1 %} <b>Shared by all linked items.</b>{% endif %}</p>
     <div class="table-wrap"><table>
       <tr><th>Part</th><th class="num">Qty each</th><th class="num">On hand</th><th></th></tr>
-      {% for line in item.components %}
+      {% for line in item.parts_list %}
       <tr>
         <td><a href="{{ url_for('views.item_detail', item_id=line.component_id) }}">{{ line.component.name }}</a></td>
         <td class="num">{{ line.quantity }}</td>
@@ -101,8 +102,8 @@
   <section class="panel">
     <h2>Used in</h2>
     <ul>
-      {% for line in used_in %}<li><a href="{{ url_for('views.item_detail', item_id=line.product_id) }}">{{ line.product.name }}</a> <span class="muted">× {{ line.quantity }}</span></li>{% endfor %}
-      {% for p in used_in_sets %}<li><a href="{{ url_for('views.item_detail', item_id=p.option_set.product_id) }}#options">{{ p.option_set.product.name }}</a> <span class="muted">· {{ p.option_set.label }} × {{ p.quantity }}</span></li>{% endfor %}
+      {% for line in used_in %}<li><a href="{{ url_for('views.item_detail', item_id=line.product_id) }}">{{ line.product.name }}</a> <span class="muted">× {{ line.quantity }}{% if line.product.sharers %} · and {{ line.product.sharers|length }} linked: {{ line.product.sharers|map(attribute='name')|join(', ') }}{% endif %}</span></li>{% endfor %}
+      {% for p in used_in_sets %}<li><a href="{{ url_for('views.item_detail', item_id=p.option_set.product_id) }}#options">{{ p.option_set.product.name }}</a> <span class="muted">· {{ p.option_set.label }} × {{ p.quantity }}{% if p.option_set.product.sharers %} · and {{ p.option_set.product.sharers|length }} linked: {{ p.option_set.product.sharers|map(attribute='name')|join(', ') }}{% endif %}</span></li>{% endfor %}
     </ul>
   </section>
   {% endif %}
@@ -114,7 +115,7 @@
     <h2>Sub-variations</h2>
     <a class="btn primary" href="{{ url_for('views.option_set_new', item_id=item.id) }}">+ New sub-variation</a>
   </div>
-  <p class="small muted">For options set up in Infinite Options. Each sub-variation is "when option X is Y, use these parts". When this product sells, the parts of the sub-variation the customer chose are used up, and each sub-variation's availability is worked out from its parts.{% if item.components %} A product with sub-variations doesn't use its general parts list.{% endif %}
+  <p class="small muted">For options set up in Infinite Options. Each sub-variation is "when option X is Y, use these parts". When this product sells, the parts of the sub-variation the customer chose are used up, and each sub-variation's availability is worked out from its parts.{% if item.parts_list %} A product with sub-variations doesn't use its general parts list.{% endif %}
     {% if item.stock_group|length > 1 %}<br><b>Shared by all linked items:</b> {% for g in item.stock_group %}{{ g.name }}{{ ', ' if not loop.last }}{% endfor %}.{% endif %}</p>
   <div class="table-wrap"><table>
     <tr><th>When</th><th>Uses parts</th><th class="num">Available</th><th></th></tr>

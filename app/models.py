@@ -114,9 +114,22 @@ class Item(db.Model):
         return bool(self.sub_variations)
 
     @property
+    def parts_list(self):
+        """General parts list, shared across the linked-stock group. Like the
+        count, it's kept on stock_root; use this rather than `components`."""
+        if self.kind != "product":
+            return []
+        return self.stock_root.components
+
+    @property
+    def is_made_to_order(self):
+        """The group's made-to-order setting (also kept on stock_root)."""
+        return self.kind == "product" and bool(self.stock_root.made_to_order)
+
+    @property
     def parts_based(self):
         """Made to order from a parts list: availability comes from the parts."""
-        return self.made_to_order and bool(self.components) and not self.has_sub_variations
+        return self.is_made_to_order and bool(self.parts_list) and not self.has_sub_variations
 
     @property
     def available(self):
@@ -144,20 +157,20 @@ class Item(db.Model):
     @property
     def buildable(self):
         """How many could be built from parts currently on hand."""
-        if not self.components:
+        if not self.parts_list:
             return None
         return max(
-            0, min(line.component.on_hand // line.quantity for line in self.components)
+            0, min(line.component.on_hand // line.quantity for line in self.parts_list)
         )
 
     @property
     def limiting_parts(self):
         """The parts that cap `buildable` (the ones to restock first)."""
-        if not self.components:
+        if not self.parts_list:
             return []
         n = self.buildable
         return [
-            line for line in self.components
+            line for line in self.parts_list
             if max(0, line.component.on_hand) // line.quantity <= n
         ]
 

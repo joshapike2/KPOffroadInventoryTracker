@@ -4,6 +4,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 
 from .models import (
+    BomLine,
     Item,
     Movement,
     OptionSet,
@@ -65,6 +66,7 @@ def link_stock(items, source, add_counts=False):
 
     add_counts=False keeps the source's count (the others' counts are dropped);
     add_counts=True adds each newly linked item's count to the source.
+    The group also shares one parts list and one set of sub-variations.
     """
     source = source.stock_root
     added = 0
@@ -76,6 +78,7 @@ def link_stock(items, source, add_counts=False):
             added += item.on_hand
         if item.stock_source_id is None:
             _move_option_sets(item, source)
+            _move_parts_list(item, source)
         for f in followers:
             f.stock_source = source
         item.stock_source = source
@@ -108,6 +111,27 @@ def _move_option_sets(item, source):
             option_set.product = source  # moves it between the two collections
 
 
+def _move_parts_list(item, source):
+    """A group shares one parts list and made-to-order setting, kept on the item
+    holding the count. If the group has no list yet it takes `item`'s; otherwise
+    the group's list wins and `item`'s is dropped."""
+    if item.components and not source.components:
+        for line in list(item.components):
+            if line.component_id != source.id:
+                line.product = source  # moves it between the two collections
+        source.made_to_order = item.made_to_order
+    item.components.clear()
+
+
+def _copy_parts_list(source, item):
+    item.components.clear()
+    db.session.flush()  # delete old rows before adding ones for the same parts
+    for line in source.components:
+        if line.component_id != item.id:
+            item.components.append(BomLine(component=line.component, quantity=line.quantity))
+    item.made_to_order = source.made_to_order
+
+
 def _copy_option_sets(source, item):
     for s in source.option_sets:
         item.option_sets.append(
@@ -131,12 +155,13 @@ def _copy_option_sets(source, item):
 
 def unlink_stock(item):
     """Give a linked item its own count again (starting from the shared count).
-    It keeps a copy of the group's sub-variations."""
+    It keeps a copy of the group's parts list and sub-variations."""
     source = item.stock_source
     if source is None:
         return
     if item.kind == "product":
         _copy_option_sets(source, item)
+        _copy_parts_list(source, item)
     item.stock_source = None
     db.session.flush()
     db.session.expire(source, ["sharers"])
@@ -159,7 +184,7 @@ def items_changed_by_order(order_id):
 
 def build(item, qty, note=None):
     """Build `qty` finished units: add them to stock and use up their parts."""
-    for line in item.components:
+    for line in item.parts_list:
         change_stock(
             line.component,
             -line.quantity * qty,
@@ -171,8 +196,8 @@ def build(item, qty, note=None):
 
 
 def _deduct_for_sale(item, qty, order_id, order_name):
-    if item.made_to_order and item.components:
-        for line in item.components:
+    if item.is_made_to_order and item.parts_list:
+        for line in item.parts_list:
             change_stock(
                 line.component,
                 -line.quantity * qty,

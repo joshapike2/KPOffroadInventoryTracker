@@ -470,6 +470,97 @@ def test_linked_items_share_sub_variations(app, client):
     assert [(w.option_value, w.replace_id, w.with_id) for w in b_black.swaps] == [("Stainless", nut.id, plate.id)]
 
 
+def test_linked_items_share_parts_list(app, client):
+    from app.inventory import link_stock, unlink_stock
+
+    bolt = make("Bolt", 20, kind="part")
+    tab = make("Tab", 9, kind="part")
+    a = make("Tools - 4Runner", 0, shopify_variant_id="81", made_to_order=True)
+    b = make("Tools - Tacoma", 0, shopify_variant_id="82")
+    c = make("Tools - GX470", 0, shopify_variant_id="83")
+    a.components = [BomLine(component=bolt, quantity=2), BomLine(component=tab, quantity=3)]
+    db.session.commit()
+    link_stock([b, c], a)
+    db.session.commit()
+    db.session.expire_all()
+    assert (a.available, b.available, c.available) == (3, 3, 3)
+    assert b.parts_based and b.is_made_to_order
+
+    # Selling a linked item uses up the shared parts, not a finished count.
+    apply_order(order(810, (82, None, 1)))
+    db.session.expire_all()
+    assert (bolt.on_hand, tab.on_hand, a.on_hand, b.on_hand) == (18, 6, 0, 0)
+    page = client.get(f"/items/{c.id}").data
+    assert b"Shared by all linked items" in page and b"Tab" in page
+    assert b"and 2 linked: Tools - GX470, Tools - Tacoma" in client.get(f"/items/{tab.id}").data
+
+    # Edits from any linked item change the group's list.
+    client.post(f"/items/{c.id}/bom", data={"component_id": tab.id, "quantity": 1})
+    db.session.expire_all()
+    assert {(l.component.name, l.quantity) for l in a.parts_list} == {("Bolt", 2), ("Tab", 1)}
+    tab_line = next(l for l in a.components if l.component_id == tab.id)
+    client.post(f"/items/{b.id}/bom/{tab_line.id}/delete")
+    db.session.expire_all()
+    assert [l.component.name for l in c.parts_list] == ["Bolt"]
+    client.post(f"/items/{b.id}/edit", data={
+        "kind": "product", "name": b.name, "made_to_order": "1", "bom_present": "1",
+        "bom_component": [str(bolt.id), str(tab.id), str(a.id)], "bom_qty": ["1", "2", "1"]})
+    db.session.expire_all()
+    # The linked item itself can't be one of the parts.
+    assert {(l.component.name, l.quantity) for l in a.components} == {("Bolt", 1), ("Tab", 2)}
+    assert b.components == [] and a.made_to_order
+
+    # Unlinking keeps a separate copy.
+    unlink_stock(c)
+    db.session.commit()
+    client.post(f"/items/{c.id}/bom", data={"component_id": tab.id, "quantity": 6})
+    db.session.expire_all()
+    assert {(l.component.name, l.quantity) for l in c.parts_list} == {("Bolt", 1), ("Tab", 6)}
+    assert {(l.component.name, l.quantity) for l in a.parts_list} == {("Bolt", 1), ("Tab", 2)}
+    assert c.made_to_order
+
+    # Linking when only the joining item has a list: the group takes it over.
+    # When both have one, the group's is kept.
+    d = make("Tools - FJ", 0)
+    link_stock([c], d)
+    db.session.commit()
+    db.session.expire_all()
+    assert {(l.component.name, l.quantity) for l in d.components} == {("Bolt", 1), ("Tab", 6)}
+    assert d.made_to_order and c.components == []
+    link_stock([d], a)
+    db.session.commit()
+    db.session.expire_all()
+    for i in (a, b, c, d):
+        assert {(l.component.name, l.quantity) for l in i.parts_list} == {("Bolt", 1), ("Tab", 2)}
+    assert db.session.query(BomLine).count() == 2
+
+
+@pytest.mark.parametrize("how", ["form", "bulk"])
+def test_linking_to_any_member_brings_the_whole_group(app, client, how):
+    from app.inventory import link_stock
+
+    bolt = make("Bolt", 20, kind="part")
+    a = make("A", 4, made_to_order=True)
+    b = make("B", 0)
+    a.components = [BomLine(component=bolt, quantity=2)]
+    new = make("New", 0)
+    link_stock([b], a)
+    db.session.commit()
+
+    # Pick B, which is linked but isn't the item holding the count.
+    if how == "form":
+        client.post(f"/items/{new.id}/edit", data={
+            "kind": "product", "name": "New", "bom_present": "1",
+            "share_present": "1", "share_ids": [str(b.id)]})
+    else:
+        client.post("/items/link", data={"ids": [new.id, b.id], "source_id": new.id, "mode": "keep"})
+    db.session.expire_all()
+    for i in (a, b, new):
+        assert {x.name for x in i.stock_group} == {"A", "B", "New"}
+        assert [(l.component.name, l.quantity) for l in i.parts_list] == [("Bolt", 2)]
+        assert i.is_made_to_order and i.available == 10
+
+
 def test_old_option_rules_become_sub_variations(tmp_path):
     from sqlalchemy import text as sql
 
@@ -553,9 +644,13 @@ def test_shared_stock_across_variants(app, client, monkeypatch):
     client.post(f"/items/{b.id}/stock", data={"action": "count", "qty": 10})
     db.session.expire_all()
     assert (a.on_hand, b.on_hand, c.on_hand) == (10, 10, 10)
-    assert b"Shares stock with" in client.get(f"/items/{b.id}").data
-    assert b"This count is shared with" in client.get(f"/items/{a.id}").data
-    assert b"shared stock" in client.get("/items").data
+    # Every item's page lists the whole group, not just the one holding the count.
+    for shown in (a, b, c):
+        page = client.get(f"/items/{shown.id}").data.decode()
+        assert "Shares stock with 2 other items" in page
+        for other in {a, b, c} - {shown}:
+            assert f'<a href="/items/{other.id}">{other.name}</a>' in page
+    assert client.get("/items").data.count(b"shared stock (3 items)") == 3
 
     # Unlink gives an item its own count again.
     client.post(f"/items/{c.id}/unlink")

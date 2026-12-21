@@ -72,10 +72,10 @@
         <option value="1">Add them to the shared count</option>
       </select></div>
   </div>
-  <p class="small muted">All of these items share one count. Selling, receiving or building any of them changes it, and every linked Shopify listing shows the same number. Adding an item that already shares stock with others brings its whole group along.</p>
+  <p class="small muted">All of these items share one count. Selling, receiving or building any of them changes it, and every linked Shopify listing shows the same number. Adding an item that already shares stock with others brings its whole group along. Linked products also share one parts list, made-to-order setting and set of sub-variations. If both sides already have a parts list, this group's is kept.</p>
 
   <p><label style="display:inline-flex; gap:8px; align-items:center; color:inherit">
-    <input type="checkbox" name="made_to_order" value="1" {{ 'checked' if item.made_to_order }}>
+    <input type="checkbox" name="made_to_order" value="1" {{ 'checked' if item.is_made_to_order }}>
     Made to order: stock comes from parts
   </label><br><span class="small muted">Available = how many you can make from the parts list with parts on hand. Selling it uses up the parts, and products that share parts update together.</span></p>
   <div><label>Notes</label><textarea name="notes">{{ item.notes or '' }}</textarea></div>
@@ -104,8 +104,8 @@
     {% elif part_choices %}
     <p class="small muted">The parts and quantity in one of this product. Building it uses them up, and so does selling it if it's made to order.</p>
     <div id="bom-rows">
-      {% for line in item.components %}{{ part_row(line.component_id, line.quantity) }}{% endfor %}
-      {% if not item.components %}{{ part_row() }}{% endif %}
+      {% for line in item.parts_list %}{{ part_row(line.component_id, line.quantity) }}{% endfor %}
+      {% if not item.parts_list %}{{ part_row() }}{% endif %}
     </div>
     <template id="bom-template">{{ part_row() }}</template>
     <button type="button" onclick="addPartRow()">+ Add another part</button>

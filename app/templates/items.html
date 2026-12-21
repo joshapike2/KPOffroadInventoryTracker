@@ -54,11 +54,10 @@
     <tr>
       <td><input type="checkbox" class="sel" name="ids" value="{{ i.id }}" aria-label="Select {{ i.name }}"></td>
       <td><a href="{{ url_for('views.item_detail', item_id=i.id) }}">{{ i.name }}</a>
-        {% if i.made_to_order %}<span class="pill">made to order</span>{% endif %}
+        {% if i.is_made_to_order %}<span class="pill">made to order</span>{% endif %}
         {% if not i.tracked and not i.archived %}<span class="pill low">drop-ship</span>{% endif %}
         {% if i.stocked is not none %}<span class="pill" title="Set on this product, not from the brand">own setting</span>{% endif %}
-        {% if i.stock_source %}<span class="pill on" title="Shares stock with {{ i.stock_source.name }}">shared stock → {{ i.stock_source.name }}</span>
-        {% elif i.sharers %}<span class="pill on">shared stock ({{ i.sharers|length + 1 }} items)</span>{% endif %}</td>
+        {% if i.stock_source or i.sharers %}<span class="pill on" title="Shares stock with {{ i.stock_group|rejectattr('id', 'equalto', i.id)|map(attribute='name')|join(', ') }}">shared stock ({{ i.stock_group|length }} items)</span>{% endif %}</td>
       <td class="small">{{ i.sku or '' }}</td>
       <td class="small">{{ i.brand.name if i.brand else '' }}</td>
       <td class="small muted">{{ i.kind }}</td>

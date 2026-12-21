@@ -184,7 +184,10 @@ def _fill_item(item, form):
     item.supplier = _blank_to_none(form.get("supplier"))
     item.notes = _blank_to_none(form.get("notes"))
     item.stocked = {"yes": True, "no": False}.get(form.get("stocked"))
-    item.made_to_order = bool(form.get("made_to_order")) and item.kind == "product"
+    if item.kind == "product":
+        item.stock_root.made_to_order = bool(form.get("made_to_order"))  # shared by the group
+    elif not item.stock_source and not item.sharers:
+        item.made_to_order = False
     variant = _blank_to_none(form.get("shopify_variant_id"))
     if variant != item.shopify_variant_id:
         item.shopify_variant_id = variant
@@ -192,24 +195,28 @@ def _fill_item(item, form):
 
 
 def _fill_bom(item, form):
-    """Replace the parts list from the form's bom_component/bom_qty rows."""
+    """Replace the (group's) parts list from the form's bom_component/bom_qty rows."""
     if "bom_present" not in form:
         return
+    group_ids = {i.id for i in item.stock_group}
+    if item.kind != "product" and len(group_ids) > 1:
+        return  # a part's form has no parts list; leave its group's alone
     wanted = {}
     if item.kind == "product":
         for cid, qty in zip(form.getlist("bom_component"), form.getlist("bom_qty")):
             cid, qty = _int(cid, None), _int(qty, 0)
-            if cid and qty > 0 and cid != item.id:
+            if cid and qty > 0 and cid not in group_ids:
                 wanted[cid] = wanted.get(cid, 0) + qty
-    for line in list(item.components):
+    lines = item.stock_root.components
+    for line in list(lines):
         if line.component_id in wanted:
             line.quantity = wanted.pop(line.component_id)
         else:
-            item.components.remove(line)
+            lines.remove(line)
     for cid, qty in wanted.items():
         component = db.session.get(Item, cid)
         if component:
-            item.components.append(BomLine(component=component, quantity=qty))
+            lines.append(BomLine(component=component, quantity=qty))
 
 
 def _form_context(item):
@@ -256,7 +263,11 @@ def _apply_links(item, form):
     to_link = db.session.scalars(select(Item).where(Item.id.in_(to_link_ids))).all()
     added = [i for i in to_link if i.id not in current]
     if to_link:
-        inventory.link_stock(to_link, root, add_counts=form.get("share_add_counts") == "1")
+        # An item from another group brings that whole group (and its parts list) along.
+        joining = {i if i in old_group else i.stock_root for i in to_link}
+        inventory.link_stock(
+            sorted(joining, key=lambda i: i.id), root, add_counts=form.get("share_add_counts") == "1"
+        )
 
     parts = []
     if added:
@@ -339,7 +350,7 @@ def item_detail(item_id):
     ).all()
     candidates, option_totals = [], []
     if item.kind == "product":
-        taken = {line.component_id for line in item.components} | {item.id}
+        taken = {line.component_id for line in item.parts_list} | set(group_ids)
         candidates = [
             i
             for i in db.session.scalars(
@@ -380,16 +391,16 @@ def item_stock(item_id):
         inventory.set_count(item, qty, note=note)
         msg = f"Count set to {qty}."
     elif action == "build":
-        if not item.components:
+        if not item.parts_list:
             flash("Add parts to this product before building it.", "error")
             return redirect(url_for("views.item_detail", item_id=item_id))
         short = [
             line.component.name
-            for line in item.components
+            for line in item.parts_list
             if line.component.on_hand < line.quantity * qty
         ]
         inventory.build(item, qty, note=note)
-        touched += [line.component for line in item.components]
+        touched += [line.component for line in item.parts_list]
         msg = f"Built {qty}."
         if short:
             msg += " Not enough on hand for: " + ", ".join(short) + " (now negative)."
@@ -407,14 +418,15 @@ def bom_add(item_id):
     item = db.get_or_404(Item, item_id)
     component = db.get_or_404(Item, _int(request.form.get("component_id")))
     qty = max(1, _int(request.form.get("quantity"), 1))
-    if component.id == item.id:
-        flash("An item can't be a part of itself.", "error")
+    if component.id in {i.id for i in item.stock_group}:
+        flash("An item can't be a part of itself or of an item it's linked to.", "error")
     else:
-        existing = next((l for l in item.components if l.component_id == component.id), None)
+        lines = item.stock_root.components  # shared by the linked group
+        existing = next((l for l in lines if l.component_id == component.id), None)
         if existing:
             existing.quantity = qty
         else:
-            item.components.append(BomLine(component=component, quantity=qty))
+            lines.append(BomLine(component=component, quantity=qty))
         db.session.commit()
         if item.parts_based:
             _push_to_shopify([item])
@@ -423,8 +435,9 @@ def bom_add(item_id):
 
 @bp.post("/items/<int:item_id>/bom/<int:line_id>/delete")
 def bom_delete(item_id, line_id):
+    item = db.get_or_404(Item, item_id)
     line = db.get_or_404(BomLine, line_id)
-    if line.product_id == item_id:
+    if line.product_id == item.stock_root.id:
         product = line.product
         db.session.delete(line)
         db.session.commit()
@@ -467,7 +480,9 @@ def items_link():
         flash("Choose which item's count to use.", "error")
         return redirect(url_for("views.items"))
     source = source.stock_root
-    inventory.link_stock(rows, source, add_counts=request.form.get("mode") == "add")
+    # Already-linked items bring their whole group along.
+    joining = sorted({i.stock_root for i in rows}, key=lambda i: i.id)
+    inventory.link_stock(joining, source, add_counts=request.form.get("mode") == "add")
     db.session.commit()
     flash(f"{len(rows)} items now share one stock count ({source.on_hand} on hand).", "ok")
     _push_to_shopify([source])
