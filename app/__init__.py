@@ -104,9 +104,6 @@ def create_app(test_config=None):
         SHOPIFY_CLIENT_SECRET=env("SHOPIFY_CLIENT_SECRET", ""),
         # Secret used to sign webhooks; defaults to the app's client secret.
         SHOPIFY_WEBHOOK_SECRET=env("SHOPIFY_WEBHOOK_SECRET") or env("SHOPIFY_CLIENT_SECRET", ""),
-        SHOPIFY_LOCATION_ID=env("SHOPIFY_LOCATION_ID", ""),
-        # Push counts back to Shopify after builds, receipts and adjustments.
-        SHOPIFY_PUSH_STOCK=env("SHOPIFY_PUSH_STOCK", "true").lower() in ("1", "true", "yes"),
     )
     if test_config:
         app.config.update(test_config)

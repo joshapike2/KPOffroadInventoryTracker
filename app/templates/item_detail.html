@@ -36,7 +36,7 @@
     {% set subs = item.sub_variations %}
     <div class="big-count">{{ subs|length - item.sub_variations_out|length }}<span class="muted" style="font-size:1.2rem"> / {{ subs|length }}</span></div>
     <p class="small muted">sub-variations in stock{% if item.reorder_point %} · alert when any is at {{ item.reorder_point }} or less{% if item.low %} · <b style="color:var(--warn)">some running low</b>{% endif %}{% endif %}</p>
-    <p class="small muted">Stock comes from each sub-variation's parts (see below). Selling it uses up the parts for the option the customer chose, so restock the parts rather than the product. This is tracked only here and isn't sent to Shopify.</p>
+    <p class="small muted">Stock comes from each sub-variation's parts (see below). Selling it uses up the parts for the option the customer chose, so restock the parts rather than the product.</p>
     {% elif item.parts_based %}
     <div class="big-count {{ 'neg-t' if item.available <= 0 }}">{{ item.available }}</div>
     <p class="small muted">available, worked out from parts on hand{% if item.reorder_point %} · alert at {{ item.reorder_point }}{% if item.low %} · <b style="color:var(--warn)">running low</b>{% endif %}{% endif %}</p>

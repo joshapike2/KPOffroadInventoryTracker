@@ -13,7 +13,7 @@
         {% elif cfg.SHOPIFY_CLIENT_ID and cfg.SHOPIFY_CLIENT_SECRET %}<span class="pill on">client ID + secret</span>
         {% else %}<span class="pill neg">missing</span>{% endif %}</td></tr>
       <tr><td>Webhook signing secret</td><td>{% if cfg.SHOPIFY_WEBHOOK_SECRET %}<span class="pill on">set</span>{% else %}<span class="pill neg">missing: webhooks will be rejected</span>{% endif %}</td></tr>
-      <tr><td>Push counts to Shopify</td><td>{{ 'On' if cfg.SHOPIFY_PUSH_STOCK else 'Off' }} <span class="small muted">(after receive, build, count and remove)</span></td></tr>
+      <tr><td>Access</td><td><span class="pill on">read-only</span> <span class="small muted">This app never changes stock, products or orders in Shopify.</span></td></tr>
       <tr><td>Items linked</td><td>{{ linked }}</td></tr>
     </table>
     <div class="actions">
@@ -29,7 +29,7 @@
 
   <section class="panel">
     <h2>2. Turn on automatic updates</h2>
-    <p class="small muted">Registers webhooks so Shopify tells this app about every new and cancelled order. Requires <code>APP_URL</code> to be this app's public address.</p>
+    <p class="small muted">Registers webhooks so Shopify tells this app about every new and cancelled order. This changes nothing in your store. Requires <code>APP_URL</code> to be this app's public address.</p>
     <p class="small">Order created → <code>{{ webhook_base }}/orders-create</code><br>Order cancelled → <code>{{ webhook_base }}/orders-cancelled</code></p>
     <form method="post" action="{{ url_for('views.shopify_register_webhooks') }}"><button class="primary">Register webhooks</button></form>
   </section>

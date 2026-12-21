@@ -3,8 +3,7 @@ import logging
 
 from flask import Blueprint, abort, current_app, request
 
-from .inventory import apply_order, cancel_order, items_changed_by_order
-from .sync import push_counts
+from .inventory import apply_order, cancel_order
 from .shopify import normalize_shop, verify_webhook
 
 bp = Blueprint("webhooks", __name__, url_prefix="/webhooks/shopify")
@@ -26,22 +25,11 @@ def _verified_payload():
     return json.loads(request.get_data())
 
 
-def _push_linked(order):
-    """Shopify only changes the variant that sold. Bring up to date the variants
-    that share its stock and the parts-based products that use the same parts."""
-    try:
-        push_counts(items_changed_by_order(order["id"]), include_self=False)
-    except Exception:  # never fail the webhook over this; counts here are correct
-        log.exception("Could not push shared stock to Shopify for %s", order.get("name"))
-
-
 @bp.post("/orders-create")
 def orders_create():
     order = _verified_payload()
     result = apply_order(order, source="webhook")
     log.info("orders/create %s: %s", order.get("name"), result)
-    if result.startswith("applied"):
-        _push_linked(order)
     return {"result": result}
 
 
@@ -50,6 +38,4 @@ def orders_cancelled():
     order = _verified_payload()
     result = cancel_order(order)
     log.info("orders/cancelled %s: %s", order.get("name"), result)
-    if result.startswith("restocked"):
-        _push_linked(order)
     return {"result": result}

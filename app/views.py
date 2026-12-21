@@ -30,7 +30,6 @@ from .models import (
     db,
 )
 from .shopify import ShopifyClient, ShopifyError
-from .sync import push_counts
 
 bp = Blueprint("views", __name__)
 
@@ -55,16 +54,6 @@ def _float_or_none(value):
 def _blank_to_none(value):
     value = (value or "").strip()
     return value or None
-
-
-def _push_to_shopify(items):
-    """After a manual change, send new counts to Shopify (including shared-stock items)."""
-    try:
-        n = push_counts(items)
-        if n:
-            flash(f"Updated Shopify stock for {n} product(s).", "ok")
-    except ShopifyError as e:
-        flash(f"Saved here, but couldn't update Shopify: {e}", "error")
 
 
 # ---- auth -------------------------------------------------------------------
@@ -302,8 +291,6 @@ def item_new():
         link_msg = _apply_links(item, request.form)
         db.session.commit()
         flash(f"Added {item.name}." + (f" {link_msg}" if link_msg else ""), "ok")
-        if link_msg:
-            _push_to_shopify([item])
         return redirect(url_for("views.item_detail", item_id=item.id))
     return render_template("item_form.html", **_form_context(item))
 
@@ -326,8 +313,6 @@ def item_edit(item_id):
             flash("That SKU or Shopify variant is already used by another item.", "error")
             return redirect(url_for("views.item_edit", item_id=item_id))
         flash("Saved." + (f" {link_msg}" if link_msg else ""), "ok")
-        if link_msg or item.parts_based:
-            _push_to_shopify([item])
         return redirect(url_for("views.item_detail", item_id=item.id))
     return render_template("item_form.html", **_form_context(item))
 
@@ -380,7 +365,6 @@ def item_stock(item_id):
     if qty is None or qty < 0 or (qty == 0 and action != "count"):
         flash("Enter a quantity.", "error")
         return redirect(url_for("views.item_detail", item_id=item_id))
-    touched = [item]
     if action == "receive":
         inventory.change_stock(item, qty, "receive", note=note)
         msg = f"Received {qty}."
@@ -400,7 +384,6 @@ def item_stock(item_id):
             if line.component.on_hand < line.quantity * qty
         ]
         inventory.build(item, qty, note=note)
-        touched += [line.component for line in item.parts_list]
         msg = f"Built {qty}."
         if short:
             msg += " Not enough on hand for: " + ", ".join(short) + " (now negative)."
@@ -409,7 +392,6 @@ def item_stock(item_id):
         return redirect(url_for("views.item_detail", item_id=item_id))
     db.session.commit()
     flash(msg, "ok")
-    _push_to_shopify(touched)
     return redirect(url_for("views.item_detail", item_id=item_id))
 
 
@@ -428,8 +410,6 @@ def bom_add(item_id):
         else:
             lines.append(BomLine(component=component, quantity=qty))
         db.session.commit()
-        if item.parts_based:
-            _push_to_shopify([item])
     return redirect(url_for("views.item_detail", item_id=item_id))
 
 
@@ -438,12 +418,8 @@ def bom_delete(item_id, line_id):
     item = db.get_or_404(Item, item_id)
     line = db.get_or_404(BomLine, line_id)
     if line.product_id == item.stock_root.id:
-        product = line.product
         db.session.delete(line)
         db.session.commit()
-        db.session.expire(product, ["components"])
-        if product.parts_based:
-            _push_to_shopify([product])
     return redirect(url_for("views.item_detail", item_id=item_id))
 
 
@@ -485,7 +461,6 @@ def items_link():
     inventory.link_stock(joining, source, add_counts=request.form.get("mode") == "add")
     db.session.commit()
     flash(f"{len(rows)} items now share one stock count ({source.on_hand} on hand).", "ok")
-    _push_to_shopify([source])
     return redirect(url_for("views.item_detail", item_id=source.id))
 
 
@@ -881,25 +856,16 @@ def shopify_sync_orders():
     except ShopifyError as e:
         flash(str(e), "error")
         return redirect(url_for("views.shopify"))
-    new, changed = 0, []
+    new = 0
     for order in orders:
         result = inventory.apply_order(order, source="sync")
         if result.startswith("applied"):
             new += 1
-            changed.append(order["id"])
-        elif order.get("cancelled_at") and inventory.cancel_order(order).startswith("restocked"):
-            changed.append(order["id"])
+        elif order.get("cancelled_at"):
+            inventory.cancel_order(order)
     Setting.put("last_order_sync", now)
     db.session.commit()
     flash(f"Checked {len(orders)} order(s) since {since}; {new} were new.", "ok")
-    touched = [i for oid in changed for i in inventory.items_changed_by_order(oid)]
-    if touched:
-        try:
-            n = push_counts(touched, include_self=False)
-            if n:
-                flash(f"Updated Shopify stock for {n} related product(s).", "ok")
-        except ShopifyError as e:
-            flash(f"Orders applied, but couldn't update Shopify: {e}", "error")
     return redirect(url_for("views.shopify"))
 
 

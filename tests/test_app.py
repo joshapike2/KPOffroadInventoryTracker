@@ -13,6 +13,23 @@ from app.models import BomLine, Brand, Item, Movement, db
 SECRET = "test-secret"
 
 
+@pytest.fixture(autouse=True)
+def shopify_calls(monkeypatch):
+    """Records every request to Shopify and refuses it. No test may make one
+    unless it replaces this, so stock changes can't reach the store."""
+    from app import shopify
+
+    calls = []
+
+    def blocked(url, **kw):
+        calls.append((url, kw))
+        raise AssertionError(f"Unexpected request to Shopify: {url}")
+
+    monkeypatch.setattr(shopify.requests, "post", blocked)
+    yield calls
+    assert calls == []
+
+
 @pytest.fixture
 def app(tmp_path):
     # Set TEST_DATABASE_URL to run against Postgres instead of a throwaway SQLite file.
@@ -24,7 +41,7 @@ def app(tmp_path):
             "SQLALCHEMY_DATABASE_URI": pg or f"sqlite:///{tmp_path / 'test.db'}",
             "SHOPIFY_WEBHOOK_SECRET": SECRET,
             "SHOPIFY_SHOP": "my-shop",
-            "SHOPIFY_PUSH_STOCK": False,
+            "SHOPIFY_ADMIN_TOKEN": "test-token",
             "APP_PASSWORD": "",
         }
     )
@@ -256,13 +273,9 @@ def sub_variation(product, name, value, *parts):
     return s
 
 
-def test_sub_variations_from_infinite_options(app, client, monkeypatch):
-    from app import sync
+def test_sub_variations_from_infinite_options(app, client):
     from app.models import OrderLine
 
-    fake = RecordingShopify()
-    monkeypatch.setattr(sync.ShopifyClient, "from_config", classmethod(lambda cls: fake))
-    app.config["SHOPIFY_PUSH_STOCK"] = True
     kit = make("Alignment Kit", 0, shopify_variant_id="500", shopify_inventory_item_id="9500")
     hardware = make("Hardware Pack", 6, kind="part")
     bracket_5g = make("5G4R Bracket Set", 10, kind="part")
@@ -291,11 +304,10 @@ def test_sub_variations_from_infinite_options(app, client, monkeypatch):
     assert signed_post(client, "/webhooks/shopify/orders-create", payload).status_code == 200
     db.session.expire_all()
     # Only the chosen sub-variation's parts are used; the general parts list and the
-    # product's own count are untouched; nothing is sent to Shopify.
+    # product's own count are untouched.
     assert (bracket_5g.on_hand, hardware.on_hand, bracket_3g.on_hand) == (8, 2, 1)
     assert (old_part.on_hand, kit.on_hand) == (50, 0)
     assert (s5.available, s3.available) == (1, 1)
-    assert fake.pushed == {}
     line = db.session.query(OrderLine).one()
     assert line.option_match == "Vehicle: 5th Gen 4Runner"
 
@@ -601,23 +613,37 @@ def inspect_tables(engine):
     return sa_inspect(engine).get_table_names()
 
 
-class RecordingShopify:
-    def __init__(self):
-        self.pushed = {}
+def test_shopify_client_is_read_only(app, client, monkeypatch, shopify_calls):
+    from app import shopify
 
-    def primary_location_id(self):
-        return "1"
+    sent = []
 
-    def set_available(self, inventory_item_id, quantity, location_id):
-        self.pushed[inventory_item_id] = quantity
+    class Reply:
+        status_code = 200
+
+        def json(self):
+            return {"data": {"webhookSubscriptionCreate": {"userErrors": []}}}
+
+    def post(url, **kw):
+        sent.append(kw["json"]["query"])
+        return Reply()
+
+    monkeypatch.setattr(shopify.requests, "post", post)
+    api = shopify.ShopifyClient.from_config()
+    # Anything that would change the store is refused before it's sent.
+    for change in ("mutation { inventorySetQuantities(input: {}) { userErrors { message } } }",
+                   "\n  mutation($i: ProductInput!) { productUpdate(input: $i) { product { id } } }"):
+        with pytest.raises(shopify.ShopifyError, match="read-only"):
+            api.graphql(change)
+    assert sent == []
+    # Signing up for order notifications still works.
+    app.config["APP_URL"] = "https://inventory.example.com"
+    client.post("/shopify/webhooks")
+    assert len(sent) == 2 and all("webhookSubscriptionCreate" in q for q in sent)
+    assert b"read-only" in client.get("/shopify").data
 
 
-def test_shared_stock_across_variants(app, client, monkeypatch):
-    from app import sync
-
-    fake = RecordingShopify()
-    monkeypatch.setattr(sync.ShopifyClient, "from_config", classmethod(lambda cls: fake))
-    app.config["SHOPIFY_PUSH_STOCK"] = True
+def test_shared_stock_across_variants(app, client):
     a = make("Solo Double Shear - Tacoma", 6, shopify_variant_id="11", shopify_inventory_item_id="911", reorder_point=3)
     b = make("Solo Double Shear - 4Runner", 6, shopify_variant_id="12", shopify_inventory_item_id="912")
     c = make("Solo Double Shear - FJ", 2, shopify_variant_id="13", shopify_inventory_item_id="913")
@@ -627,14 +653,11 @@ def test_shared_stock_across_variants(app, client, monkeypatch):
     client.post("/items/link", data={"ids": [a.id, b.id, c.id], "source_id": a.id, "mode": "keep"})
     db.session.expire_all()
     assert (a.on_hand, b.on_hand, c.on_hand) == (6, 6, 6)
-    assert fake.pushed == {"911": 6, "912": 6, "913": 6}
 
-    # Selling any variant lowers the shared count, and the other listings are pushed.
-    fake.pushed.clear()
+    # Selling any variant lowers the shared count.
     signed_post(client, "/webhooks/shopify/orders-create", order(300, (12, None, 2), (13, None, 1)))
     db.session.expire_all()
     assert (a.on_hand, b.on_hand, c.on_hand) == (3, 3, 3)
-    assert fake.pushed == {"911": 3, "912": 3, "913": 3}
     assert a.low and not b.low  # reported once, on the source
     signed_post(client, "/webhooks/shopify/orders-cancelled", order(300))
     db.session.expire_all()
@@ -659,12 +682,7 @@ def test_shared_stock_across_variants(app, client, monkeypatch):
     assert (a.on_hand, c.on_hand) == (10, 6)
 
 
-def test_stock_from_shared_parts(app, client, monkeypatch):
-    from app import sync
-
-    fake = RecordingShopify()
-    monkeypatch.setattr(sync.ShopifyClient, "from_config", classmethod(lambda cls: fake))
-    app.config["SHOPIFY_PUSH_STOCK"] = True
+def test_stock_from_shared_parts(app, client):
     nuts = make("Nut", 3, kind="part")
     plate = make("Plate", 10, kind="part")
     a = make("Bracket A", 0, shopify_variant_id="31", shopify_inventory_item_id="931", made_to_order=True)
@@ -678,21 +696,17 @@ def test_stock_from_shared_parts(app, client, monkeypatch):
     assert (a.available, b.available) == (1, 1)
     assert [l.component.name for l in a.limiting_parts] == ["Nut"]
 
-    # Selling A uses the nuts, so both go to 0 and both are pushed to Shopify.
-    # The T-shirt (sold too) isn't pushed: Shopify already lowered it.
+    # Selling A uses the nuts, so both go to 0.
     signed_post(client, "/webhooks/shopify/orders-create", order(400, (31, None, 1), (33, None, 1)))
     db.session.expire_all()
     assert (nuts.on_hand, plate.on_hand, a.available, b.available, plain.on_hand) == (0, 9, 0, 0, 4)
-    assert fake.pushed == {"931": 0, "932": 0}
     dash = client.get("/").data
     assert b"Out of stock" in dash and b"Short on Nut (0/3)" in dash
 
     # Receiving nuts updates every product that uses them.
-    fake.pushed.clear()
     client.post(f"/items/{nuts.id}/stock", data={"action": "receive", "qty": 7})
     db.session.expire_all()
     assert (a.available, b.available) == (2, 2)
-    assert fake.pushed == {"931": 2, "932": 2}
     page = client.get(f"/items/{a.id}").data
     assert b"worked out from parts" in page and b"Limited by" in page
     assert b"from parts" in client.get("/items").data

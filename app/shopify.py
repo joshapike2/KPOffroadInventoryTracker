@@ -99,6 +99,9 @@ class ShopifyClient:
         return token
 
     def graphql(self, query, variables=None):
+        # This app only reads from the store. Refuse anything that would change it.
+        if "mutation" in query and "webhookSubscriptionCreate(" not in query:
+            raise ShopifyError("This app is read-only and doesn't make changes in Shopify.")
         resp = requests.post(
             f"https://{self.shop}/admin/api/{self.api_version}/graphql.json",
             json={"query": query, "variables": variables or {}},
@@ -192,43 +195,11 @@ class ShopifyClient:
                 return out
             cursor = page["pageInfo"]["endCursor"]
 
-    def primary_location_id(self):
-        configured = current_app.config.get("SHOPIFY_LOCATION_ID")
-        if configured:
-            return configured
-        nodes = self.graphql("{ locations(first: 1) { nodes { id name } } }")["locations"]["nodes"]
-        if not nodes:
-            raise ShopifyError("The store has no locations.")
-        return gid_number(nodes[0]["id"])
-
-    # ---- writes ------------------------------------------------------------
-
-    def set_available(self, inventory_item_id, quantity, location_id):
-        data = self.graphql(
-            """
-            mutation($input: InventorySetQuantitiesInput!) {
-              inventorySetQuantities(input: $input) { userErrors { field message } }
-            }""",
-            {
-                "input": {
-                    "name": "available",
-                    "reason": "correction",
-                    "ignoreCompareQuantity": True,
-                    "quantities": [
-                        {
-                            "inventoryItemId": f"gid://shopify/InventoryItem/{inventory_item_id}",
-                            "locationId": f"gid://shopify/Location/{location_id}",
-                            "quantity": int(quantity),
-                        }
-                    ],
-                }
-            },
-        )
-        errors = data["inventorySetQuantities"]["userErrors"]
-        if errors:
-            raise ShopifyError("; ".join(e["message"] for e in errors))
+    # ---- order notifications ------------------------------------------------
 
     def register_webhook(self, topic, url):
+        """Ask Shopify to notify this app about orders. Changes nothing in the store,
+        and is the only mutation `graphql` lets through."""
         data = self.graphql(
             """
             mutation($topic: WebhookSubscriptionTopic!, $sub: WebhookSubscriptionInput!) {

@@ -176,12 +176,6 @@ def unlink_stock(item):
     )
 
 
-def items_changed_by_order(order_id):
-    """Items whose count an order changed (for updating Shopify afterwards)."""
-    moves = db.session.scalars(select(Movement).where(Movement.order_id == str(order_id))).all()
-    return list({m.item_id: m.item for m in moves}.values())
-
-
 def build(item, qty, note=None):
     """Build `qty` finished units: add them to stock and use up their parts."""
     for line in item.parts_list:

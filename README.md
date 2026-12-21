@@ -10,7 +10,8 @@ Inventory for the products you stock yourself, kept up to date by your Shopify o
 - **Cancelled order** → the stock is put back.
 - **Build** a product → finished stock goes up and its parts go down.
 - Receive, remove, physical counts, reorder points, low-stock list, full history of every change.
-- After a manual change, the new count is pushed back to Shopify (`SHOPIFY_PUSH_STOCK`).
+- **Read-only with Shopify:** it reads products and orders, and never changes stock, products or
+  orders in your store. Its only other request is asking Shopify to notify it about orders (webhooks).
 
 ## Run it on your PC
 
@@ -30,8 +31,8 @@ Webhooks can't reach your PC, but **Shopify → Sync orders now** pulls the orde
 
 1. In the Shopify **Dev Dashboard** (dev.shopify.com), create an app owned by the same
    organization as your store.
-2. Give it these Admin API scopes: `read_products`, `read_orders`, `read_inventory`,
-   `write_inventory`, `read_locations`. Release a version and install it on your store.
+2. Give it these Admin API scopes: `read_products`, `read_orders`, `read_inventory`.
+   It needs no write scopes. Release a version and install it on your store.
 3. Copy the app's **Client ID** and **Client secret** into `SHOPIFY_CLIENT_ID` and
    `SHOPIFY_CLIENT_SECRET`, and set `SHOPIFY_SHOP` to `your-store.myshopify.com`.
    If you already have an `shpat_…` Admin API token, put it in `SHOPIFY_ADMIN_TOKEN` instead.
