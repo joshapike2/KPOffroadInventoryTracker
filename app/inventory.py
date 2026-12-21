@@ -187,6 +187,7 @@ def _copy_option_sets(source, item):
             OptionSet(
                 option_name=s.option_name,
                 option_value=s.option_value,
+                is_default=s.is_default,
                 parts=[OptionSetPart(component=p.component, quantity=p.quantity) for p in s.parts],
                 swaps=[
                     OptionSetSwap(
@@ -248,12 +249,20 @@ def sale_uses(item, qty, properties):
     Used both for sales and for the Part Picker, so they always agree.
     """
     if item.has_sub_variations:
+        chosen = [(s, "") for s in item.sub_variations if s.matches(properties) is not None]
+        if not chosen:
+            # Nothing matched: use the default for any option the order didn't choose
+            # at all (one per option). A choice the app doesn't know is still flagged.
+            seen = set()
+            for s in item.sub_variations:
+                key = s.option_name.strip().lower()
+                if s.is_default and key not in seen and s.option_missing(properties):
+                    seen.add(key)
+                    chosen.append((s, " (default)"))
         uses, labels = [], []
-        for option_set in item.sub_variations:
-            if option_set.matches(properties) is None:
-                continue
+        for option_set, note in chosen:
             parts, swaps = option_set.effective_parts(properties)
-            label = option_set.label + "".join(f" + {l}" for l in dict.fromkeys(s.label for s in swaps))
+            label = option_set.label + note + "".join(f" + {l}" for l in dict.fromkeys(s.label for s in swaps))
             labels.append(label)
             uses += [(component, per_unit * qty, label) for component, per_unit in parts]
         return uses, "; ".join(labels)

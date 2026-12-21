@@ -252,6 +252,9 @@ class OptionSet(db.Model):
     product_id = db.Column(db.Integer, db.ForeignKey("item.id"), nullable=False, index=True)
     option_name = db.Column(db.String(255), nullable=False)
     option_value = db.Column(db.String(255), nullable=False)  # "*" matches any value
+    # Used when an order doesn't choose this option at all (e.g. a kit ordered
+    # with no options counts as "Kit: Cam Tabs Only").
+    is_default = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
 
     product = db.relationship("Item", back_populates="option_sets")
     parts = db.relationship(
@@ -350,6 +353,11 @@ class OptionSet(db.Model):
     def matches(self, properties):
         """Return the matching property value, or None."""
         return option_matches(self.option_name, self.option_value, properties)
+
+    def option_missing(self, properties):
+        """True if the order didn't choose this option at all."""
+        want = self.option_name.strip().lower()
+        return not any(str(name).strip().lower() == want for name, _value in properties)
 
 
 def option_label(name, value):

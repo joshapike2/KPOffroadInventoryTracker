@@ -738,6 +738,11 @@ def _option_set_form(item, option_set):
                 db.session.add(option_set)
             option_set.option_name = name
             option_set.option_value = value or "*"
+            option_set.is_default = bool(request.form.get("is_default"))
+            if option_set.is_default:  # one default per option
+                for other in root.option_sets:
+                    if other is not option_set and other.option_name.strip().lower() == name.lower():
+                        other.is_default = False
             for p in list(option_set.parts):
                 if p.component_id in wanted:
                     p.quantity = wanted.pop(p.component_id)
@@ -766,13 +771,14 @@ def _option_set_form(item, option_set):
             return redirect(url_for("views.item_detail", item_id=item.id) + "#options")
         # Re-show what was typed.
         rows = zip(request.form.getlist("set_component"), request.form.getlist("set_qty"))
-        form = {"option_name": name, "option_value": value,
+        form = {"option_name": name, "option_value": value, "is_default": bool(request.form.get("is_default")),
                 "rows": [(_int(c, None), _int(q, 1)) for c, q in rows],
                 "swaps": _raw_swap_rows(request.form)}
     else:
         form = {
             "option_name": option_set.option_name if option_set else "",
             "option_value": option_set.option_value if option_set else "",
+            "is_default": option_set.is_default if option_set else False,
             "rows": [(p.component_id, p.quantity) for p in option_set.parts] if option_set else [],
             "swaps": [
                 (w.option_name, w.option_value, w.replace_id, w.with_id, w.quantity)

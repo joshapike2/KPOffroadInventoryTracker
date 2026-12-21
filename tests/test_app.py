@@ -473,6 +473,68 @@ def test_swaps_for_one_choice_count_together(app, client):
     assert b"used Kit: Octagons and Bolts + Octagons: Stainless Steel<" in client.get("/orders").data
 
 
+def test_default_sub_variation_when_option_not_chosen(app, client):
+    from app.models import OptionSetSwap, OrderLine
+
+    plate, key, tool = make("Cam Tab", 40, kind="part"), make("Key", 100, kind="part"), make("Tool", 5, kind="part")
+    octagon = make("Octagon", 40, kind="part")
+    kit = make("FJ Kit", 0, shopify_variant_id="720")
+    cams = sub_variation(kit, "Kit", "Cam Tabs Only", (plate, 4), (key, 16))
+    full = sub_variation(kit, "Kit", "Octagons and Bolts Only", (octagon, 4))
+    cams.swaps.append(OptionSetSwap(option_name="Alignment Tool", option_value="Yes", with_component=tool))
+    db.session.commit()
+
+    # Make Cam Tabs Only the default through the form.
+    client.post(f"/items/{kit.id}/sub-variations/{cams.id}", data={
+        "option_name": "Kit", "option_value": "Cam Tabs Only", "is_default": "1",
+        "set_component": [str(plate.id), str(key.id)], "set_qty": ["4", "16"],
+        "swap_name": ["Alignment Tool"], "swap_value": ["Yes"], "swap_replace": [""],
+        "swap_with": [str(tool.id)], "swap_qty": [""]})
+    db.session.expire_all()
+    assert cams.is_default and not full.is_default
+    assert b">default</span>" in client.get(f"/items/{kit.id}").data
+
+    def sell(oid, *props):
+        apply_order({"id": oid, "name": f"#{oid}", "line_items": [{"variant_id": 720, "quantity": 1,
+                     "properties": [{"name": n, "value": v} for n, v in props]}]})
+        db.session.expire_all()
+        return db.session.query(OrderLine).filter(OrderLine.order.has(shopify_order_id=str(oid))).one().option_match
+
+    # No options at all: Cam Tabs Only.
+    assert sell(1) == "Kit: Cam Tabs Only (default)"
+    assert (plate.on_hand, key.on_hand, tool.on_hand, octagon.on_hand) == (36, 84, 5, 40)
+    # No Kit option, but other options still apply.
+    assert sell(2, ("Alignment Tool", "Yes")) == "Kit: Cam Tabs Only (default) + Alignment Tool: Yes"
+    assert (plate.on_hand, tool.on_hand) == (32, 4)
+    # A Kit choice the app doesn't know is flagged, not defaulted.
+    assert sell(3, ("Kit", "Something New")) == ""
+    assert plate.on_hand == 32
+    # A normal choice is unaffected.
+    assert sell(4, ("Kit", "Octagons and Bolts Only")) == "Kit: Octagons and Bolts Only"
+
+    # Making the other one the default unticks this one.
+    client.post(f"/items/{kit.id}/sub-variations/{full.id}", data={
+        "option_name": "Kit", "option_value": "Octagons and Bolts Only", "is_default": "1",
+        "set_component": [str(octagon.id)], "set_qty": ["4"]})
+    db.session.expire_all()
+    assert full.is_default and not cams.is_default
+
+
+def test_old_database_gets_default_column(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "old.db"
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE option_set (id INTEGER PRIMARY KEY, product_id INTEGER NOT NULL,"
+                " option_name VARCHAR(255) NOT NULL, option_value VARCHAR(255) NOT NULL)")
+    con.execute("INSERT INTO option_set (product_id, option_name, option_value) VALUES (1, 'Kit', 'Cam Tabs Only')")
+    con.commit()
+    con.close()
+    create_app({"TESTING": True, "SQLALCHEMY_DATABASE_URI": f"sqlite:///{path}"})
+    rows = sqlite3.connect(path).execute("SELECT is_default FROM option_set").fetchall()
+    assert rows == [(0,)]
+
+
 def test_linked_items_share_sub_variations(app, client):
     from app.inventory import link_stock, unlink_stock
 

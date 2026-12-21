@@ -54,6 +54,10 @@
       <input id="opt-value" name="option_value" list="opt-values" value="{{ form.option_value }}" required placeholder="e.g. 5th Gen 4Runner"></div>
   </div>
   <p class="small muted">Type these exactly as Infinite Options sends them; names and choices from past orders are suggested as you type. Upper/lower case doesn't matter. Use <code>*</code> as the choice to match any value.</p>
+  <p><label style="display:inline-flex; gap:8px; align-items:center; color:inherit">
+    <input type="checkbox" name="is_default" value="1" {{ 'checked' if form.is_default }}>
+    Default: use this when an order doesn't choose this option at all
+  </label><br><span class="small muted">For example, a kit ordered with no options counts as Cam Tabs Only. Only one sub-variation per option can be the default. An order that picks a choice with no sub-variation is still flagged.</span></p>
   <datalist id="opt-names">{% for n in seen_names %}<option value="{{ n }}">{% endfor %}</datalist>
   <datalist id="opt-values">{% for v in seen_values %}<option value="{{ v }}">{% endfor %}</datalist>
 
