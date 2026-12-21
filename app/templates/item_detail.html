@@ -118,21 +118,26 @@
   <p class="small muted">For options set up in Infinite Options. Each sub-variation is "when option X is Y, use these parts". When this product sells, the parts of the sub-variation the customer chose are used up, and each sub-variation's availability is worked out from its parts.{% if item.parts_list %} A product with sub-variations doesn't use its general parts list.{% endif %}
     {% if item.stock_group|length > 1 %}<br><b>Shared by all linked items:</b> {% for g in item.stock_group %}{{ g.name }}{{ ', ' if not loop.last }}{% endfor %}.{% endif %}</p>
   <div class="table-wrap"><table>
-    <tr><th>When</th><th>Uses parts</th><th class="num">Available</th><th></th></tr>
+    <tr><th>When</th><th>Uses parts <span class="muted">(on hand)</span></th><th class="num">Can make</th><th></th></tr>
     {% for s in item.sub_variations %}
     <tr>
       <td><span class="small muted">{{ s.option_name }}</span><br><b>{{ 'any value' if s.option_value == '*' else s.option_value }}</b></td>
       <td class="small">
         {% for p in s.parts %}{{ p.quantity }} × <a href="{{ url_for('views.item_detail', item_id=p.component_id) }}">{{ p.component.name }}</a> <span class="muted">({{ p.component.on_hand }})</span>{{ ', ' if not loop.last }}{% endfor %}
-        {% for w in s.swaps %}
-        <div style="margin-top:4px">↳ <span class="muted">if</span> {{ w.label }}: {{ w.describe }}
-          {% set n = s.available_with(w) %}<span class="pill {{ 'neg' if n <= 0 }}" title="How many could be made with this swap">{{ n }} available</span></div>
+        {% for c in s.swap_choices %}
+        <div style="margin-top:6px">↳ <span class="muted">if</span> <b>{{ c.label }}</b>
+          <span class="pill {{ 'neg' if c.available <= 0 }}" title="Complete units that can be made with this choice, counting every part">can make {{ c.available }}</span>
+          {% for w in c.swaps %}<div style="margin-left:18px">{{ w.describe }}{% if w.with_id %} <span class="muted">({{ w.with_component.on_hand }} on hand)</span>{% endif %}</div>{% endfor %}
+          {% if c.available <= 0 or (item.reorder_point and c.available <= item.reorder_point) %}
+          <div class="muted" style="margin-left:18px">short on {% for part, qty in c.short %}{{ part.name }} ({{ part.on_hand }} on hand, needs {{ qty }}){{ ', ' if not loop.last }}{% endfor %}</div>
+          {% endif %}
+        </div>
         {% endfor %}
       </td>
       <td class="num">
         {% if s.available <= 0 %}<span class="pill neg">0</span>{% elif item.reorder_point and s.available <= item.reorder_point %}<span class="pill low">{{ s.available }}</span>{% else %}{{ s.available }}{% endif %}
         {% if s.available <= 0 or (item.reorder_point and s.available <= item.reorder_point) %}
-        <div class="small muted">short on {% for p in s.limiting_parts %}{{ p.component.name }}{{ ', ' if not loop.last }}{% endfor %}</div>
+        <div class="small muted">short on {% for p in s.limiting_parts %}{{ p.component.name }} ({{ p.component.on_hand }} on hand, needs {{ p.quantity }}){{ ', ' if not loop.last }}{% endfor %}</div>
         {% endif %}
       </td>
       <td class="num" style="white-space:nowrap">

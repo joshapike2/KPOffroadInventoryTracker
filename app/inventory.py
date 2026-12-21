@@ -258,7 +258,7 @@ def apply_order(order, source="webhook"):
             labels = []
             for option_set in matched:
                 parts, swaps = option_set.effective_parts(props)
-                label = option_set.label + "".join(f" + {s.label}" for s in swaps)
+                label = option_set.label + "".join(f" + {l}" for l in dict.fromkeys(s.label for s in swaps))
                 labels.append(label)
                 for component, per_unit in parts:
                     change_stock(

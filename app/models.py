@@ -309,9 +309,32 @@ class OptionSet(db.Model):
         """How many of this sub-variation the parts on hand can make."""
         return self._can_make([(p.component, p.quantity) for p in self.parts])
 
-    def available_with(self, swap):
-        """How many could be made with this one swap applied."""
-        return self._can_make(self.effective_parts(only=[swap])[0])
+    @property
+    def swap_choices(self):
+        """Swaps grouped by the choice that triggers them, since an order applies
+        them together. Each is {label, swaps, available, short}, where
+        `available` is how many complete units can be made with that choice and
+        `short` is the [(component, qty)] holding it back."""
+        groups = {}
+        for swap in self.swaps:
+            key = (swap.option_name.strip().lower(), swap.option_value.strip().lower())
+            groups.setdefault(key, []).append(swap)
+        out = []
+        for (_name, value), swaps in groups.items():
+            if value == "*":
+                parts, _ = self.effective_parts(only=swaps)
+            else:  # exactly what an order with this choice would use
+                parts, _ = self.effective_parts([[swaps[0].option_name, swaps[0].option_value]])
+            n = self._can_make(parts)
+            out.append(
+                {
+                    "label": swaps[0].label,
+                    "swaps": swaps,
+                    "available": n,
+                    "short": [(c, q) for c, q in parts if max(0, c.on_hand) // q <= n],
+                }
+            )
+        return out
 
     @property
     def limiting_parts(self):

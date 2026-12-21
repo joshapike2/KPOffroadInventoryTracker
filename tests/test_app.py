@@ -400,10 +400,12 @@ def test_swaps_change_a_sub_variations_parts(app, client):
     assert [(w.option_name, w.replace_id, w.with_id, w.quantity) for w in s.swaps] == [
         ("Octagons", mild.id, stainless.id, None), ("Add-ons", None, tool.id, None)]
     # Normal: 10 mild / 2 = 5. With stainless: 3 / 2 = 1.
-    octo = s.swaps[0]
-    assert (s.available, s.available_with(octo)) == (5, 1)
+    assert s.available == 5
+    assert [(c["label"], c["available"]) for c in s.swap_choices] == [
+        ("Octagons: Stainless", 1), ("Add-ons: Alignment Tool", 5)]
     page = client.get(f"/items/{kit.id}").data
-    assert b"replace Mild Steel Octagon with Stainless Octagon (same qty)" in page and b"1 available" in page
+    assert b"replace Mild Steel Octagon with Stainless Octagon (same qty)" in page
+    assert b"(3 on hand)" in page and b"can make 1<" in page
 
     # An order choosing stainless octagons uses stainless instead of mild steel.
     apply_order({"id": 1000, "name": "#2000", "line_items": [{"variant_id": 600, "quantity": 1, "properties": [
@@ -434,6 +436,41 @@ def test_swaps_change_a_sub_variations_parts(app, client):
     assert b"must be in this sub-variation" in resp.data and b"Octagons" in resp.data
     db.session.expire_all()
     assert len(s.swaps) == 3  # unchanged
+
+
+def test_swaps_for_one_choice_count_together(app, client):
+    """Like the FJ Cruiser kit: stainless swaps two octagon sizes, and a part
+    that isn't swapped is what's out of stock."""
+    from app.models import OptionSetSwap
+
+    kit = make("FJ Kit", 0, shopify_variant_id="610")
+    m20, m20_ss = make("M20 Octagon", 392, kind="part"), make("M20 SS Octagon", 81, kind="part")
+    five8, five8_ss = make("5/8 Octagon", 404, kind="part"), make("5/8 SS Octagon", 9, kind="part")
+    nut = make("Stover Nut", 0, kind="part")
+    s = sub_variation(kit, "Kit", "Octagons and Bolts", (m20, 4), (five8, 4), (nut, 2))
+    for old, new in ((m20, m20_ss), (five8, five8_ss)):
+        s.swaps.append(OptionSetSwap(option_name="Octagons", option_value="Stainless Steel",
+                                     replace_component=old, with_component=new))
+    db.session.commit()
+
+    # Plenty of octagons, but no nuts: say so, and still show the octagons on hand.
+    (choice,) = s.swap_choices
+    assert choice["available"] == 0 and [c.name for c, _ in choice["short"]] == ["Stover Nut"]
+    page = client.get(f"/items/{kit.id}").data.decode()
+    assert "(81 on hand)" in page and "can make 0<" in page
+    assert page.count("short on Stover Nut (0 on hand, needs 2)") == 2  # normal and stainless
+
+    # With nuts, both swaps apply at once, so the 9 small stainless ones are the limit.
+    client.post(f"/items/{nut.id}/stock", data={"action": "receive", "qty": 40})
+    db.session.expire_all()
+    (choice,) = s.swap_choices
+    assert (s.available, choice["available"], len(choice["swaps"])) == (20, 2, 2)
+    apply_order({"id": 1100, "name": "#2100", "line_items": [{"variant_id": 610, "quantity": 1, "properties": [
+        {"name": "Kit", "value": "Octagons and Bolts"}, {"name": "Octagons", "value": "Stainless Steel"}]}]})
+    db.session.expire_all()
+    assert (m20.on_hand, m20_ss.on_hand, five8.on_hand, five8_ss.on_hand, nut.on_hand) == (392, 77, 404, 5, 38)
+    assert s.swap_choices[0]["available"] == 1
+    assert b"used Kit: Octagons and Bolts + Octagons: Stainless Steel<" in client.get("/orders").data
 
 
 def test_linked_items_share_sub_variations(app, client):
