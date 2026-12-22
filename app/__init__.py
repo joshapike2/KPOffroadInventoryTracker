@@ -39,7 +39,10 @@ def _upgrade_schema():
     item_cols = {c["name"] for c in insp.get_columns("item")}
     line_cols = {c["name"] for c in insp.get_columns("order_line")}
     set_cols = {c["name"] for c in insp.get_columns("option_set")}
+    set_part_cols = {c["name"] for c in insp.get_columns("option_set_part")}
     with db.engine.begin() as conn:
+        if "bag" not in set_part_cols:
+            conn.execute(text("ALTER TABLE option_set_part ADD COLUMN bag VARCHAR(80)"))
         if "is_default" not in set_cols:
             conn.execute(text("ALTER TABLE option_set ADD COLUMN is_default BOOLEAN NOT NULL DEFAULT FALSE"))
         if "stocked" not in item_cols:

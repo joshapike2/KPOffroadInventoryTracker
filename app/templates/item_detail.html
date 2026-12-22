@@ -124,7 +124,7 @@
       <td><span class="small muted">{{ s.option_name }}</span><br><b>{{ 'any value' if s.option_value == '*' else s.option_value }}</b>
         {% if s.is_default %}<br><span class="pill on" title="Used when an order doesn't choose {{ s.option_name }} at all">default</span>{% endif %}</td>
       <td class="small">
-        {% for p in s.parts %}{{ p.quantity }} × <a href="{{ url_for('views.item_detail', item_id=p.component_id) }}">{{ p.component.name }}</a> <span class="muted">({{ p.component.on_hand }})</span>{{ ', ' if not loop.last }}{% endfor %}
+        {% for p in s.parts %}{{ p.quantity }} × <a href="{{ url_for('views.item_detail', item_id=p.component_id) }}">{{ p.component.name }}</a> <span class="muted">({{ p.component.on_hand }})</span>{% if p.bag %} <span class="pill" title="Pre-made bag">{{ p.bag }}</span>{% endif %}{{ ', ' if not loop.last }}{% endfor %}
         {% for c in s.swap_choices %}
         <div style="margin-top:6px">↳ <span class="muted">if</span> <b>{{ c.label }}</b>
           <span class="pill {{ 'neg' if c.available <= 0 }}" title="Complete units that can be made with this choice, counting every part">can make {{ c.available }}</span>

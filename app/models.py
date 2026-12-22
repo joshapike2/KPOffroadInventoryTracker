@@ -274,32 +274,52 @@ class OptionSet(db.Model):
     def label(self):
         return option_label(self.option_name, self.option_value)
 
-    def effective_parts(self, properties=None, only=None):
-        """The parts to use, as [(component, qty)], after applying swaps.
-
-        Applies the swaps whose option matches `properties`, or exactly the
-        swaps in `only`. Returns (parts, swaps_applied).
-        """
-        parts = {p.component_id: [p.component, p.quantity] for p in self.parts}
+    def _swapped(self, properties=None, only=None):
+        """{component_id: [component, qty, bag]} after swaps, and the swaps applied.
+        A replacement goes in the bag of the part it replaces; an added part
+        goes in no bag (unless it joins a part already in one)."""
+        parts = {p.component_id: [p.component, p.quantity, p.bag] for p in self.parts}
         if only is not None:
             candidates = only
         else:
             candidates = [s for s in self.swaps if s.matches(properties or [])]
         applied = []
         for swap in candidates:
-            replaced_qty = None
+            replaced_qty = replaced_bag = None
             if swap.replace_id:
                 if swap.replace_id not in parts:
                     continue  # that part isn't in this sub-variation (any more)
-                replaced_qty = parts.pop(swap.replace_id)[1]
+                _c, replaced_qty, replaced_bag = parts.pop(swap.replace_id)
             if swap.with_id:
                 n = swap.quantity or replaced_qty or 1
                 if swap.with_id in parts:
                     parts[swap.with_id][1] += n
                 else:
-                    parts[swap.with_id] = [swap.with_component, n]
+                    parts[swap.with_id] = [swap.with_component, n, replaced_bag]
             applied.append(swap)
-        return [(c, q) for c, q in parts.values()], applied
+        return parts, applied
+
+    def effective_parts(self, properties=None, only=None):
+        """The parts to use, as [(component, qty)], after applying swaps.
+
+        Applies the swaps whose option matches `properties`, or exactly the
+        swaps in `only`. Returns (parts, swaps_applied).
+        """
+        parts, applied = self._swapped(properties, only)
+        return [(c, q) for c, q, _bag in parts.values()], applied
+
+    def bags(self, properties=None):
+        """The pre-made bags one unit uses, after swaps:
+        [(bag name, ((component, qty), ...))], contents sorted by part name."""
+        parts, _ = self._swapped(properties)
+        grouped = {}
+        for component, qty, bag in parts.values():
+            if bag:
+                grouped.setdefault(bag, []).append((component, qty))
+        return [
+            (bag, tuple(sorted(contents, key=lambda cq: cq[0].name.lower())))
+            for bag, contents in sorted(grouped.items())
+        ]
 
     @staticmethod
     def _can_make(parts):
@@ -421,6 +441,9 @@ class OptionSetPart(db.Model):
     option_set_id = db.Column(db.Integer, db.ForeignKey("option_set.id"), nullable=False, index=True)
     component_id = db.Column(db.Integer, db.ForeignKey("item.id"), nullable=False)
     quantity = db.Column(db.Integer, nullable=False, default=1)
+    # Pre-made bag this part goes in (e.g. "Nut & washer bag"); parts with the
+    # same bag name in a sub-variation make up one bag. None = not bagged.
+    bag = db.Column(db.String(80))
 
     option_set = db.relationship("OptionSet", back_populates="parts")
     component = db.relationship("Item")

@@ -1,5 +1,6 @@
 import hmac
 from datetime import datetime, timedelta, timezone
+from itertools import zip_longest
 
 from flask import (
     Blueprint,
@@ -708,11 +709,12 @@ def _option_set_form(item, option_set):
     if request.method == "POST":
         name = request.form.get("option_name", "").strip()
         value = request.form.get("option_value", "").strip()
-        wanted = {}
-        for cid, qty in zip(request.form.getlist("set_component"), request.form.getlist("set_qty")):
+        wanted, bags = {}, {}
+        for cid, qty, bag in _part_rows(request.form):
             cid, qty = _int(cid, None), _int(qty, 0)
             if cid and qty > 0:
                 wanted[cid] = wanted.get(cid, 0) + qty
+                bags[cid] = bags.get(cid) or _bag_name(bag)
         key = (name.lower(), (value or "*").lower())
         clash = next(
             (s for s in root.option_sets
@@ -746,13 +748,14 @@ def _option_set_form(item, option_set):
             for p in list(option_set.parts):
                 if p.component_id in wanted:
                     p.quantity = wanted.pop(p.component_id)
+                    p.bag = bags.get(p.component_id)
                 else:
                     option_set.parts.remove(p)
                     db.session.delete(p)
             for cid, qty in wanted.items():
                 component = db.session.get(Item, cid)
                 if component:
-                    option_set.parts.append(OptionSetPart(component=component, quantity=qty))
+                    option_set.parts.append(OptionSetPart(component=component, quantity=qty, bag=bags.get(cid)))
             for old in list(option_set.swaps):
                 option_set.swaps.remove(old)
                 db.session.delete(old)
@@ -770,16 +773,15 @@ def _option_set_form(item, option_set):
             flash(f"Saved sub-variation {option_set.label}.", "ok")
             return redirect(url_for("views.item_detail", item_id=item.id) + "#options")
         # Re-show what was typed.
-        rows = zip(request.form.getlist("set_component"), request.form.getlist("set_qty"))
         form = {"option_name": name, "option_value": value, "is_default": bool(request.form.get("is_default")),
-                "rows": [(_int(c, None), _int(q, 1)) for c, q in rows],
+                "rows": [(_int(c, None), _int(q, 1), _bag_name(b) or "") for c, q, b in _part_rows(request.form)],
                 "swaps": _raw_swap_rows(request.form)}
     else:
         form = {
             "option_name": option_set.option_name if option_set else "",
             "option_value": option_set.option_value if option_set else "",
             "is_default": option_set.is_default if option_set else False,
-            "rows": [(p.component_id, p.quantity) for p in option_set.parts] if option_set else [],
+            "rows": [(p.component_id, p.quantity, p.bag or "") for p in option_set.parts] if option_set else [],
             "swaps": [
                 (w.option_name, w.option_value, w.replace_id, w.with_id, w.quantity)
                 for w in option_set.swaps
@@ -795,7 +797,25 @@ def _option_set_form(item, option_set):
         brands=db.session.scalars(select(Brand).order_by(Brand.name)).all(),
         seen_names=seen_names,
         seen_values=seen_values,
+        bag_names=_bag_names(),
     )
+
+
+def _part_rows(form):
+    """(component, qty, bag) for each part row of the sub-variation form."""
+    return zip_longest(form.getlist("set_component"), form.getlist("set_qty"), form.getlist("set_bag"),
+                       fillvalue="")
+
+
+def _bag_name(text):
+    """A tidy bag name, or None."""
+    return " ".join((text or "").split())[:80] or None
+
+
+def _bag_names():
+    """Bag names already in use, for the dropdown."""
+    names = db.session.scalars(select(OptionSetPart.bag).where(OptionSetPart.bag.is_not(None)).distinct())
+    return sorted({n for n in names if n}, key=str.lower)
 
 
 @bp.route("/items/<int:item_id>/sub-variations/new", methods=["GET", "POST"])
@@ -843,7 +863,7 @@ def _pick_list(orders):
             props = inventory.clean_properties(line.get("properties"))
             item = inventory.find_item(line.get("variant_id"), line.get("sku"))
             row = {"order": order, "title": line.get("name") or "", "qty": qty, "props": props,
-                   "item": item, "uses": [], "match": None, "status": "ok"}
+                   "item": item, "uses": [], "match": None, "status": "ok", "bags": []}
             rows.append(row)
             if item is None:
                 row["status"] = "unknown"
@@ -855,6 +875,8 @@ def _pick_list(orders):
             row["uses"], row["match"] = [(t, n) for t, n, _why in uses], match
             if match == "":
                 row["status"] = "nomatch"
+            if item.has_sub_variations:
+                row["bags"] = [b for s, _note in inventory.chosen_sub_variations(item, props) for b in s.bags(props)]
             kit_key = (item.name, "(no sub-variation matched)" if match == "" else match or "")
             kits[kit_key] = kits.get(kit_key, 0) + qty
             for taken, count, _why in uses:
@@ -865,6 +887,24 @@ def _pick_list(orders):
     grab = sorted(to_grab.values(), key=lambda e: (e["item"].kind != "part", e["item"].name.lower()))
     kit_rows = sorted(((name, match, n) for (name, match), n in kits.items()), key=lambda k: (k[0].lower(), k[1]))
     return grab, kit_rows, rows
+
+
+def _bags_to_make(rows):
+    """How many of each pre-made bag the pick list needs.
+
+    Bags are counted by what's in them, so a nut & washer bag with 2 nuts and
+    one with 4 are separate lines, and the same bag from different kits adds up.
+    Returns [{"bag", "contents": [(item, qty)], "qty", "orders"}].
+    """
+    made = {}
+    for row in rows:
+        for bag, contents in row["bags"]:
+            key = (bag.lower(), tuple((c.id, q) for c, q in contents))
+            entry = made.setdefault(key, {"bag": bag, "contents": list(contents), "qty": 0, "orders": []})
+            entry["qty"] += row["qty"]
+            if row["order"]["name"] not in entry["orders"]:
+                entry["orders"].append(row["order"]["name"])
+    return sorted(made.values(), key=lambda e: (e["bag"].lower(), [(c.name.lower(), q) for c, q in e["contents"]]))
 
 
 @bp.get("/picker")
@@ -885,6 +925,7 @@ def picker():
         grab=grab,
         kits=kits,
         rows=rows,
+        bags=_bags_to_make(rows),
         loaded_at=datetime.now(timezone.utc),
     )
 

@@ -7,7 +7,7 @@
 <p class="muted">Shared by all linked items: {% for g in item.stock_group %}{{ g.name }}{{ ', ' if not loop.last }}{% endfor %}.</p>
 {% endif %}
 
-{% macro part_row(selected_id=none, qty=1) %}
+{% macro part_row(selected_id=none, qty=1, bag='') %}
 <div class="row set-row" style="margin-bottom:8px">
   <select name="set_component" class="set-select" style="flex:1 1 280px" aria-label="Part">
     <option value="">Choose a part…</option>
@@ -16,6 +16,7 @@
     {% endfor %}
   </select>
   <input name="set_qty" type="number" min="1" value="{{ qty }}" style="width:80px" aria-label="Quantity per unit">
+  <input name="set_bag" list="bag-names" value="{{ bag }}" placeholder="Bag (optional)" style="flex:0 1 190px" aria-label="Pre-made bag this part goes in">
   <button type="button" class="link danger" onclick="removeSetRow(this)">Remove</button>
 </div>
 {% endmacro %}
@@ -77,8 +78,10 @@
     </select>
     <span class="small muted" id="pf-count"></span>
   </div>
+  <p class="small muted">Bag: parts you pre-bag together get the same bag name, e.g. "Nut &amp; washer bag" or "Cam tab bag". Pick one from the list or type a new one. The Part Picker then counts how many of each bag to make. Leave it blank for loose parts.</p>
+  <datalist id="bag-names">{% for b in bag_names %}<option value="{{ b }}">{% endfor %}</datalist>
   <div id="set-rows">
-    {% for cid, qty in form.rows %}{{ part_row(cid, qty) }}{% endfor %}
+    {% for cid, qty, bag in form.rows %}{{ part_row(cid, qty, bag) }}{% endfor %}
     {% if not form.rows %}{{ part_row() }}{% endif %}
   </div>
   <template id="set-template">{{ part_row() }}</template>

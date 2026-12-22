@@ -520,6 +520,75 @@ def test_default_sub_variation_when_option_not_chosen(app, client):
     assert full.is_default and not cams.is_default
 
 
+def test_bags_to_make(app, client, monkeypatch):
+    from app import views
+    from app.models import OptionSetSwap
+    from app.inventory import link_stock
+
+    nut, washer = make('3/4" Stover Nut', 100, kind="part"), make('3/4" Washer', 100, kind="part")
+    m20nut = make("M20 Nut", 100, kind="part")
+    plate, plate_ss = make("Cam Tab Plate", 40, kind="part"), make("SS Cam Tab Plate", 40, kind="part")
+    bolt, octagon = make("Bolt - Cut to 5\"", 40, kind="part"), make("Octagon", 40, kind="part")
+    tacoma = make("2nd Gen Tacoma Kit", 0, shopify_variant_id="801")
+    gx = make("GX 470 Kit", 0, shopify_variant_id="802")
+    taco1 = make("1st Gen Tacoma Kit", 0, shopify_variant_id="803")
+    link_stock([gx], tacoma)
+    db.session.commit()
+
+    # Make the 2nd Gen Tacoma's sub-variation through the form, with bag names.
+    client.post(f"/items/{tacoma.id}/sub-variations/new", data={
+        "option_name": "Kit", "option_value": "Octagons, Bolts, and Cam Tabs",
+        "set_component": [str(nut.id), str(washer.id), str(plate.id), str(bolt.id), str(octagon.id)],
+        "set_qty": ["2", "4", "2", "2", "2"],
+        "set_bag": ["Nut & washer bag", " Nut &  washer bag ", "Cam tab bag", "", ""],
+        "swap_name": ["Cam Tabs"], "swap_value": ["Stainless"], "swap_replace": [str(plate.id)],
+        "swap_with": [str(plate_ss.id)], "swap_qty": [""]})
+    full = tacoma.stock_root.option_sets[0]
+    assert {(p.component.name, p.bag) for p in full.parts} == {
+        ('3/4" Stover Nut', "Nut & washer bag"), ('3/4" Washer', "Nut & washer bag"),
+        ("Cam Tab Plate", "Cam tab bag"), ('Bolt - Cut to 5"', None), ("Octagon", None)}
+    page = client.get(f"/items/{tacoma.id}/sub-variations/{full.id}").data.decode()
+    assert 'value="Nut &amp; washer bag"' in page and '<option value="Cam tab bag">' in page
+    assert ">Nut &amp; washer bag</span>" in client.get(f"/items/{gx.id}").data.decode()
+
+    # 1st Gen Tacoma: a nut & washer bag with 4 nuts, and an M20 one.
+    sub_variation(taco1, "Kit", "Octagons and Bolts Only", (nut, 4), (washer, 4), (m20nut, 2))
+    for p in taco1.option_sets[0].parts:
+        p.bag = "Nut & washer bag" if p.component is not m20nut else "M20 nut bag"
+    db.session.commit()
+
+    def line(variant, qty, **props):
+        return {"name": f"variant {variant}", "variant_id": variant, "sku": None, "quantity": qty,
+                "properties": [{"key": k.replace("_", " "), "value": v} for k, v in props.items()]}
+
+    orders = [
+        {"id": "1", "name": "#1500", "created_at": "2026-12-21T10:00:00Z", "status": "UNFULFILLED", "line_items": [
+            line("801", 2, Kit="Octagons, Bolts, and Cam Tabs"),
+            line("802", 1, Kit="Octagons, Bolts, and Cam Tabs", Cam_Tabs="Stainless")]},
+        {"id": "2", "name": "#1501", "created_at": "2026-12-21T11:00:00Z", "status": "UNFULFILLED", "line_items": [
+            line("803", 1, Kit="Octagons and Bolts Only")]},
+    ]
+    _grab, _kits, rows = views._pick_list(orders)
+    bags = views._bags_to_make(rows)
+    got = [(b["bag"], tuple((c.name, q) for c, q in b["contents"]), b["qty"], b["orders"]) for b in bags]
+    assert got == [
+        ("Cam tab bag", (("Cam Tab Plate", 2),), 2, ["#1500"]),
+        ("Cam tab bag", (("SS Cam Tab Plate", 2),), 1, ["#1500"]),  # the swap stays in its bag
+        ("M20 nut bag", (("M20 Nut", 2),), 1, ["#1501"]),
+        # Same name, different contents: listed separately. Linked kits add up.
+        ("Nut & washer bag", (('3/4" Stover Nut', 2), ('3/4" Washer', 4)), 3, ["#1500"]),
+        ("Nut & washer bag", (('3/4" Stover Nut', 4), ('3/4" Washer', 4)), 1, ["#1501"]),
+    ]
+
+    class Fake:
+        def unfulfilled_orders(self):
+            return orders
+
+    monkeypatch.setattr(views.ShopifyClient, "from_config", classmethod(lambda cls: Fake()))
+    page = client.get("/picker").data.decode()
+    assert "Bags to make" in page and "<b>Nut &amp; washer bag</b>" in page
+
+
 def test_old_database_gets_default_column(tmp_path):
     import sqlite3
 
@@ -531,8 +600,9 @@ def test_old_database_gets_default_column(tmp_path):
     con.commit()
     con.close()
     create_app({"TESTING": True, "SQLALCHEMY_DATABASE_URI": f"sqlite:///{path}"})
-    rows = sqlite3.connect(path).execute("SELECT is_default FROM option_set").fetchall()
-    assert rows == [(0,)]
+    con = sqlite3.connect(path)
+    assert con.execute("SELECT is_default FROM option_set").fetchall() == [(0,)]
+    assert "bag" in {r[1] for r in con.execute("PRAGMA table_info(option_set_part)")}
 
 
 def test_linked_items_share_sub_variations(app, client):

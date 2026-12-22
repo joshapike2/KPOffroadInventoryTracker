@@ -43,6 +43,25 @@
   <p class="small muted">"On hand" is the app's count, which already has these orders taken off, so a negative number means you're short. Ticking "Got" just helps you keep your place on this screen; it isn't saved.</p>
 </section>
 
+{% if bags %}
+<section class="panel">
+  <h2>Bags to make</h2>
+  <div class="table-wrap"><table id="bags">
+    <tr><th style="width:1%">Done</th><th>Bag</th><th>In each bag</th><th class="num">Make</th><th>For orders</th></tr>
+    {% for b in bags %}
+    <tr>
+      <td><input type="checkbox" class="got" aria-label="Made {{ b.bag }}"></td>
+      <td><b>{{ b.bag }}</b></td>
+      <td class="small">{% for c, q in b.contents %}{{ q }} × <a href="{{ url_for('views.item_detail', item_id=c.id) }}">{{ c.name }}</a>{% if not loop.last %}<br>{% endif %}{% endfor %}</td>
+      <td class="num"><b>{{ b.qty }}</b></td>
+      <td class="small muted">{{ b.orders|join(', ') }}</td>
+    </tr>
+    {% endfor %}
+  </table></div>
+  <p class="small muted">From the Bag names in each kit's sub-variations. Bags with different contents are listed separately. These parts are also counted in To grab above.</p>
+</section>
+{% endif %}
+
 <div class="grid">
   <section class="panel">
     <h2>Kits and items to pack</h2>
@@ -109,7 +128,7 @@
 {% endif %}
 
 <script>
-  document.querySelectorAll('#grab .got').forEach(function (box) {
+  document.querySelectorAll('#grab .got, #bags .got').forEach(function (box) {
     box.addEventListener('change', function () {
       box.closest('tr').style.opacity = box.checked ? '0.45' : '';
       box.closest('tr').style.textDecoration = box.checked ? 'line-through' : '';
