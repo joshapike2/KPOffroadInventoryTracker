@@ -620,6 +620,59 @@ def test_shopify_variants_read_selected_options(app, monkeypatch):
     assert [v["options"] for v in got] == [[["Add Hubs", "Yes"]], []]
 
 
+def test_or_choices_in_sub_variations_and_swaps(app, client):
+    from app.models import OrderLine, join_choices, option_label
+
+    assert join_choices(["GX 460", " 5th Gen 4Runner | gx 460 ", ""]) == "GX 460 | 5th Gen 4Runner"
+    assert join_choices(["GX 460", "*"]) == "*" and join_choices(["", " "]) == ""
+    assert option_label("Vehicle", "A | B | C") == "Vehicle: A or B or C"
+
+    m20, m18 = make("M20 Bolt", 20, kind="part"), make("M18 Bolt", 20, kind="part")
+    octagon, ss = make("Octagon", 20, kind="part"), make("SS Octagon", 20, kind="part")
+    kit = make("Alignment Kit", 0, shopify_variant_id="880")
+    db.session.commit()
+
+    client.post(f"/items/{kit.id}/sub-variations/new", data={
+        "option_name": "Vehicle", "option_value": ["5th Gen 4Runner", "GX 460", ""],
+        "set_component": [str(m20.id), str(octagon.id)], "set_qty": ["2", "4"],
+        "swap_name": ["Octagons"], "swap_value": ["Stainless | Black Stainless"], "swap_replace": [str(octagon.id)],
+        "swap_with": [str(ss.id)], "swap_qty": [""]})
+    s = kit.option_sets[0]
+    assert s.option_value == "5th Gen 4Runner | GX 460" and s.label == "Vehicle: 5th Gen 4Runner or GX 460"
+    assert s.swaps[0].label == "Octagons: Stainless or Black Stainless"
+
+    # The edit form shows each choice in its own box.
+    form = client.get(f"/items/{kit.id}/sub-variations/{s.id}").data.decode()
+    assert 'value="5th Gen 4Runner"' in form and 'value="GX 460"' in form and "+ or" in form
+    assert 'value="Stainless"' in form and 'value="Black Stainless"' in form
+    assert "5th Gen 4Runner or GX 460" in client.get(f"/items/{kit.id}").data.decode()
+
+    # A second sub-variation can't also cover GX 460.
+    page = client.post(f"/items/{kit.id}/sub-variations/new", data={
+        "option_name": "Vehicle", "option_value": ["GX 460", "4th Gen 4Runner"],
+        "set_component": [str(m18.id)], "set_qty": ["2"]}, follow_redirects=True).data.decode()
+    assert "can&#39;t be in this one too" in page and len(kit.option_sets) == 1
+    client.post(f"/items/{kit.id}/sub-variations/new", data={
+        "option_name": "Vehicle", "option_value": ["4th Gen 4Runner", "FJ Cruiser"],
+        "set_component": [str(m18.id)], "set_qty": ["2"]})
+    assert len(kit.option_sets) == 2
+
+    def sell(oid, *props):
+        apply_order({"id": oid, "name": f"#{oid}", "line_items": [{"variant_id": 880, "quantity": 1,
+                     "properties": [{"name": n, "value": v} for n, v in props]}]})
+        db.session.expire_all()
+        return db.session.query(OrderLine).filter(OrderLine.order.has(shopify_order_id=str(oid))).one().option_match
+
+    assert sell(1, ("Vehicle", "gx 460")) == "Vehicle: 5th Gen 4Runner or GX 460"
+    assert (m20.on_hand, octagon.on_hand) == (18, 16)
+    assert sell(2, ("Vehicle", "5th Gen 4Runner"), ("Octagons", "Black Stainless")) == \
+        "Vehicle: 5th Gen 4Runner or GX 460 + Octagons: Stainless or Black Stainless"
+    assert (m20.on_hand, octagon.on_hand, ss.on_hand) == (16, 16, 16)
+    assert sell(3, ("Vehicle", "FJ Cruiser")) == "Vehicle: 4th Gen 4Runner or FJ Cruiser"
+    assert m18.on_hand == 18
+    assert sell(4, ("Vehicle", "3rd Gen 4Runner")) == ""  # neither: flagged
+
+
 def test_bags_to_make(app, client, monkeypatch):
     from app import views
     from app.models import OptionSetSwap

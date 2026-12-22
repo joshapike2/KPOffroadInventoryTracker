@@ -40,7 +40,16 @@ def _upgrade_schema():
     line_cols = {c["name"] for c in insp.get_columns("order_line")}
     set_cols = {c["name"] for c in insp.get_columns("option_set")}
     set_part_cols = {c["name"] for c in insp.get_columns("option_set_part")}
+    # Choice lists ("A | B | C") can outgrow 255 characters.
+    widen = []
+    if db.engine.dialect.name == "postgresql":
+        for table in ("option_set", "option_set_swap"):
+            col = next(c for c in insp.get_columns(table) if c["name"] == "option_value")
+            if getattr(col["type"], "length", None):
+                widen.append(table)
     with db.engine.begin() as conn:
+        for table in widen:
+            conn.execute(text(f"ALTER TABLE {table} ALTER COLUMN option_value TYPE TEXT"))
         if "variant_options" not in item_cols:
             conn.execute(text("ALTER TABLE item ADD COLUMN variant_options JSON"))
         if "bag" not in set_part_cols:

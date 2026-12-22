@@ -28,13 +28,24 @@
   {% endfor %}
 {% endmacro %}
 
+{% macro choice_input(value, cls, placeholder, label, name=none, required=false) %}
+<span class="choice row" style="gap:4px; flex:1 1 180px; flex-wrap:nowrap">
+  <input {% if name %}name="{{ name }}"{% endif %} class="{{ cls }}" list="opt-values" value="{{ value }}" placeholder="{{ placeholder }}" aria-label="{{ label }}" {{ 'required' if required }}>
+  <button type="button" class="link danger small" title="Remove this choice" onclick="removeChoice(this)">×</button>
+</span>
+{% endmacro %}
+
 {% macro swap_row(name='', value='', replace_id=none, with_id=none, qty=none) %}
 <div class="swap-row panel" style="padding:10px; margin-bottom:8px">
   <div class="row">
     <span class="small muted">If</span>
     <input name="swap_name" list="opt-names" value="{{ name }}" placeholder="Option, e.g. Octagons" style="flex:1 1 150px" aria-label="Swap option name">
     <span class="small muted">is</span>
-    <input name="swap_value" list="opt-values" value="{{ value }}" placeholder="Choice, e.g. Stainless" style="flex:1 1 150px" aria-label="Swap choice">
+    <input type="hidden" name="swap_value" value="{{ value }}">
+    <span class="choices row" style="flex:2 1 300px; gap:6px">
+      {% for c in (split_choices(value) or ['']) %}{% if not loop.first %}<span class="small muted or">or</span>{% endif %}{{ choice_input(c, 'swap-choice', 'Choice, e.g. Stainless', 'Swap choice') }}{% endfor %}
+      <button type="button" class="small" onclick="addChoice(this, 'swap-choice', 'Swap choice', null)">+ or</button>
+    </span>
   </div>
   <div class="row" style="margin-top:6px">
     <span class="small muted">replace</span>
@@ -51,10 +62,13 @@
   <div class="fields">
     <div><label for="opt-name">When option</label>
       <input id="opt-name" name="option_name" list="opt-names" value="{{ form.option_name }}" required placeholder="e.g. Vehicle"></div>
-    <div><label for="opt-value">is</label>
-      <input id="opt-value" name="option_value" list="opt-values" value="{{ form.option_value }}" required placeholder="e.g. 5th Gen 4Runner"></div>
+    <div><label>is</label>
+      <span class="choices row" style="gap:6px">
+        {% for c in (split_choices(form.option_value) or ['']) %}{% if not loop.first %}<span class="small muted or">or</span>{% endif %}{{ choice_input(c, 'opt-choice', 'e.g. 5th Gen 4Runner', 'Choice', name='option_value', required=loop.first) }}{% endfor %}
+        <button type="button" class="small" onclick="addChoice(this, 'opt-choice', 'Choice', 'option_value')">+ or</button>
+      </span></div>
   </div>
-  <p class="small muted">Type these exactly as Infinite Options sends them; names and choices from past orders are suggested as you type. Upper/lower case doesn't matter. Use <code>*</code> as the choice to match any value.</p>
+  <p class="small muted">Type these exactly as Infinite Options or Shopify sends them; names and choices from past orders and this product's Shopify options are suggested as you type. Upper/lower case doesn't matter. Use <b>+ or</b> to match any of several choices (e.g. 5th Gen 4Runner or GX 460), and <code>*</code> to match any value.</p>
   <p><label style="display:inline-flex; gap:8px; align-items:center; color:inherit">
     <input type="checkbox" name="is_default" value="1" {{ 'checked' if form.is_default }}>
     Default: use this when an order doesn't choose this option at all
@@ -88,7 +102,7 @@
   <button type="button" onclick="addSetRow()">+ Add part</button>
 
   <h2 style="margin-top:20px">Swaps (optional)</h2>
-  <p class="small muted">Change the parts above when the customer picks another option, for example "If <i>Octagons</i> is <i>Stainless</i>, replace <i>Mild steel octagon</i> with <i>Stainless octagon</i>". Leave the quantity blank to use the same quantity as the part it replaces. The part being replaced must be in the parts above.</p>
+  <p class="small muted">Change the parts above when the customer picks another option, for example "If <i>Octagons</i> is <i>Stainless</i>, replace <i>Mild steel octagon</i> with <i>Stainless octagon</i>". Use <b>+ or</b> for a swap that applies to several choices. Leave the quantity blank to use the same quantity as the part it replaces. The part being replaced must be in the parts above.</p>
   <div id="swap-rows">
     {% for n, v, r, w, q in form.swaps %}{{ swap_row(n, v, r, w, q) }}{% endfor %}
   </div>
@@ -104,6 +118,43 @@
   </div>
 </form>
 
+<script>
+  // "+ or" adds another choice; any one of them matches.
+  function addChoice(btn, cls, label, name) {
+    const box = btn.parentElement;
+    const first = box.querySelector('.choice');
+    const copy = first.cloneNode(true);
+    const input = copy.querySelector('input');
+    input.value = '';
+    input.required = false;
+    input.removeAttribute('id');
+    const or = document.createElement('span');
+    or.className = 'small muted or';
+    or.textContent = 'or';
+    box.insertBefore(or, btn);
+    box.insertBefore(copy, btn);
+    input.focus();
+  }
+  function removeChoice(btn) {
+    const choice = btn.closest('.choice');
+    const box = choice.parentElement;
+    const all = box.querySelectorAll('.choice');
+    if (all.length === 1) { choice.querySelector('input').value = ''; return; }
+    const wasFirst = all[0] === choice;
+    const or = wasFirst ? choice.nextElementSibling : choice.previousElementSibling;
+    if (or && or.classList.contains('or')) or.remove();
+    choice.remove();
+    const firstInput = box.querySelector('.choice input');
+    if (firstInput.name === 'option_value') firstInput.required = true;
+  }
+  // Each swap's choices are sent as one value: "A | B".
+  document.querySelector('form.panel').addEventListener('submit', function () {
+    document.querySelectorAll('.swap-row').forEach(function (row) {
+      const vals = Array.from(row.querySelectorAll('.swap-choice')).map(i => i.value.trim()).filter(Boolean);
+      row.querySelector('input[name="swap_value"]').value = vals.join(' | ');
+    });
+  });
+</script>
 {% if parts %}
 <script>
   const rows = document.getElementById('set-rows');

@@ -261,7 +261,8 @@ class OptionSet(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     product_id = db.Column(db.Integer, db.ForeignKey("item.id"), nullable=False, index=True)
     option_name = db.Column(db.String(255), nullable=False)
-    option_value = db.Column(db.String(255), nullable=False)  # "*" matches any value
+    # "*" matches any value; several choices are stored as "A | B" (any one matches).
+    option_value = db.Column(db.Text, nullable=False)
     # Used when an order doesn't choose this option at all (e.g. a kit ordered
     # with no options counts as "Kit: Cam Tabs Only").
     is_default = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
@@ -365,7 +366,7 @@ class OptionSet(db.Model):
             if value == "*":
                 parts, _ = self.effective_parts(only=swaps)
             else:  # exactly what an order with this choice would use
-                parts, _ = self.effective_parts([[swaps[0].option_name, swaps[0].option_value]])
+                parts, _ = self.effective_parts([[swaps[0].option_name, split_choices(value)[0]]])
             parts = self.with_parts_list(parts)
             n = self._can_make(parts)
             out.append(
@@ -385,11 +386,13 @@ class OptionSet(db.Model):
         parts = self.with_parts_list((p.component, p.quantity) for p in self.parts)
         return [(c, q) for c, q in parts if max(0, c.on_hand) // q <= n]
 
+    @property
+    def choices(self):
+        return split_choices(self.option_value)
+
     def same_choice(self, other):
-        return (self.option_name.strip().lower(), self.option_value.strip().lower()) == (
-            other.option_name.strip().lower(),
-            other.option_value.strip().lower(),
-        )
+        return self.option_name.strip().lower() == other.option_name.strip().lower() and {
+            c.lower() for c in self.choices} == {c.lower() for c in other.choices}
 
     def matches(self, properties):
         """Return the matching property value, or None."""
@@ -401,24 +404,41 @@ class OptionSet(db.Model):
         return not any(str(name).strip().lower() == want for name, _value in properties)
 
 
+def split_choices(value):
+    """A stored choice can list several, any of which matches: "A | B" -> ["A", "B"]."""
+    return [c.strip() for c in str(value or "").split("|") if c.strip()]
+
+
+def join_choices(values):
+    """Tidy one or more choices (each may itself hold "|") into the stored form.
+    "*" (any value) wins over specific choices. Returns "" if there are none."""
+    out, seen = [], set()
+    for v in values:
+        for c in split_choices(v):
+            if c.lower() not in seen:
+                seen.add(c.lower())
+                out.append(c)
+    return "*" if "*" in seen else " | ".join(out)
+
+
 def option_label(name, value):
-    return f"{name}: {'any value' if value == '*' else value}"
+    return f"{name}: {'any value' if value.strip() == '*' else ' or '.join(split_choices(value))}"
 
 
 def option_matches(option_name, option_value, properties):
-    """The customer's value if `properties` has option_name = option_value
-    (case-insensitive; '*' matches any value), else None."""
+    """The customer's value if `properties` has option_name set to one of the
+    choices in option_value (case-insensitive; '*' matches any value), else None."""
     want_name = option_name.strip().lower()
-    want_value = option_value.strip().lower()
+    wanted = {c.lower() for c in split_choices(option_value)}
     for name, value in properties:
         if str(name).strip().lower() != want_name:
             continue
         value = str(value).strip()
-        if want_value == "*" and value:
+        if "*" in wanted and value:
             return value
         # Checkbox-style options can hold several comma-separated choices.
-        choices = {value.lower()} | {v.strip().lower() for v in value.split(",")}
-        if want_value in choices:
+        chosen = {value.lower()} | {v.strip().lower() for v in value.split(",")}
+        if wanted & chosen:
             return value
     return None
 
@@ -430,7 +450,7 @@ class OptionSetSwap(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     option_set_id = db.Column(db.Integer, db.ForeignKey("option_set.id"), nullable=False, index=True)
     option_name = db.Column(db.String(255), nullable=False)
-    option_value = db.Column(db.String(255), nullable=False)
+    option_value = db.Column(db.Text, nullable=False)  # "A | B" = either one
     replace_id = db.Column(db.Integer, db.ForeignKey("item.id"))  # None = just add
     with_id = db.Column(db.Integer, db.ForeignKey("item.id"))  # None = just remove
     quantity = db.Column(db.Integer)  # None = same as the part it replaces (or 1)

@@ -25,7 +25,9 @@ from .models import (
     OptionSetPart,
     OptionSetSwap,
     OrderLine,
+    join_choices,
     option_label,
+    split_choices,
     ProcessedOrder,
     Setting,
     db,
@@ -674,7 +676,7 @@ def _raw_swap_rows(form):
         form.getlist("swap_name"), form.getlist("swap_value"), form.getlist("swap_replace"),
         form.getlist("swap_with"), form.getlist("swap_qty"),
     ):
-        out.append((name.strip(), value.strip(), _int(rep, None), _int(wth, None), _int(qty, None)))
+        out.append((name.strip(), join_choices([value]), _int(rep, None), _int(wth, None), _int(qty, None)))
     return out
 
 
@@ -711,20 +713,24 @@ def _option_set_form(item, option_set):
     ]
     if request.method == "POST":
         name = request.form.get("option_name", "").strip()
-        value = request.form.get("option_value", "").strip()
+        value = join_choices(request.form.getlist("option_value"))  # one or more choices, any matches
         wanted, bags = {}, {}
         for cid, qty, bag in _part_rows(request.form):
             cid, qty = _int(cid, None), _int(qty, 0)
             if cid and qty > 0:
                 wanted[cid] = wanted.get(cid, 0) + qty
                 bags[cid] = bags.get(cid) or _bag_name(bag)
-        key = (name.lower(), (value or "*").lower())
-        clash = next(
-            (s for s in root.option_sets
-             if s is not option_set
-             and (s.option_name.strip().lower(), s.option_value.strip().lower()) == key),
-            None,
-        )
+        # Another sub-variation for the same option can't cover the same choice.
+        mine = {c.lower() for c in split_choices(value or "*")}
+        clash, overlap = None, None
+        for s in root.option_sets:
+            if s is option_set or s.option_name.strip().lower() != name.lower():
+                continue
+            shared = mine & {c.lower() for c in s.choices}
+            if shared:
+                clash = s
+                overlap = next(c for c in split_choices(value or "*") if c.lower() in shared)
+                break
         swap_rows, swap_error = _parse_swaps(request.form, wanted)
         error = None
         if not name:
@@ -732,7 +738,8 @@ def _option_set_form(item, option_set):
         elif not wanted:
             error = "Add at least one part."
         elif clash:
-            error = f"There's already a sub-variation for {clash.label}."
+            error = (f"There's already a sub-variation for {clash.label}, so "
+                     f"{option_label(name, overlap)} can't be in this one too.")
         else:
             error = swap_error
         if error:
@@ -801,6 +808,7 @@ def _option_set_form(item, option_set):
         seen_names=seen_names,
         seen_values=seen_values,
         bag_names=_bag_names(),
+        split_choices=split_choices,
     )
 
 
