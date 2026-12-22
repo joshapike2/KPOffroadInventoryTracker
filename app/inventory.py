@@ -263,16 +263,24 @@ def sale_uses(item, qty, properties):
     Returns ([(item_to_take, count, why)], match). `why` describes the reason
     (None when the product itself is taken). `match` is None for products
     without sub-variations; otherwise the labels of the sub-variations used,
-    joined with "; ", and "" if none matched (so nothing is taken).
+    joined with "; ", "Parts list only" if none matched but the product has a
+    parts list, and "" if nothing at all applies (so nothing is taken).
+    Sub-variations match the variant's own Shopify options as well as the
+    order's options. A product's parts list is used for every order; matching
+    sub-variations add their parts on top.
     Used both for sales and for the Part Picker, so they always agree.
     """
     if item.has_sub_variations:
-        uses, labels = [], []
+        properties = item.option_values(properties)
+        uses = [(line.component, line.quantity * qty, "parts list") for line in item.parts_list]
+        labels = []
         for option_set, note in chosen_sub_variations(item, properties):
             parts, swaps = option_set.effective_parts(properties)
             label = option_set.label + note + "".join(f" + {l}" for l in dict.fromkeys(s.label for s in swaps))
             labels.append(label)
             uses += [(component, per_unit * qty, label) for component, per_unit in parts]
+        if not labels and item.parts_list:
+            labels = ["Parts list only"]
         return uses, "; ".join(labels)
     if item.is_made_to_order and item.parts_list:
         return [(line.component, line.quantity * qty, "made to order") for line in item.parts_list], None

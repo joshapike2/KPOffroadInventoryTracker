@@ -19,7 +19,7 @@
       <td>{% if c.blocked %}<span class="pill neg" title="{{ c.blocked }}">can't</span>
         {% else %}<input type="checkbox" class="chg" name="change" value="{{ c.key }}" {{ 'checked' if c.tick }} aria-label="Update {{ c.field }} of {{ c.item.name }}">{% endif %}</td>
       <td><a href="{{ url_for('views.item_detail', item_id=c.item.id) }}">{{ c.item.name }}</a></td>
-      <td>{{ {'name': 'Name', 'sku': 'SKU', 'brand': 'Brand'}[c.field] }}</td>
+      <td>{{ {'name': 'Name', 'sku': 'SKU', 'brand': 'Brand', 'options': 'Variant options'}[c.field] }}</td>
       <td class="small">{{ c.old }}{% if c.note %} <span class="pill low">{{ c.note }}</span>{% endif %}</td>
       <td class="small"><b>{{ c.new }}</b>{% if c.blocked %}<div class="neg-t">{{ c.blocked }}</div>{% endif %}</td>
     </tr>
@@ -27,7 +27,7 @@
   </table></div>
   <p class="small muted">Untick anything you want to keep as it is in this app, such as a name you shortened on purpose. A changed brand keeps the item stocked or drop-shipped as it is now.</p>
   {% else %}
-  <p>Everything matches Shopify: names, SKUs and brands are up to date.</p>
+  <p>Everything matches Shopify: names, SKUs, brands and variant options are up to date.</p>
   {% endif %}
 </section>
 

@@ -11,6 +11,7 @@
       {% if item.shopify_variant_id %}<span class="pill on">linked to Shopify</span>{% endif %}
       {% if item.archived %}<span class="pill">archived</span>{% elif not item.tracked %}<span class="pill low">drop-shipped, not tracked</span>{% endif %}
     </div>
+    {% if item.variant_options %}<div class="small muted" style="margin-top:4px">Shopify options: {% for n, v in item.variant_options %}{{ n }}: <b>{{ v }}</b>{{ ' · ' if not loop.last }}{% endfor %}</div>{% endif %}
   </div>
   <div class="actions">
     <a class="btn" href="{{ url_for('views.item_edit', item_id=item.id) }}">Edit</a>
@@ -66,10 +67,10 @@
     {% endif %}
   </section>
 
-  {% if item.kind == 'product' and not item.has_sub_variations %}
+  {% if item.kind == 'product' %}
   <section class="panel">
-    <h2>Parts list</h2>
-    <p class="small muted">{% if item.is_made_to_order %}When this sells, these parts are used up.{% else %}When you build this, these parts are used up. Sales take from finished stock.{% endif %}{% if group|length > 1 %} <b>Shared by all linked items.</b>{% endif %}</p>
+    <h2>Parts list{% if item.has_sub_variations %} <span class="small muted">(main parts)</span>{% endif %}</h2>
+    <p class="small muted">{% if item.has_sub_variations %}Used up by every sale of this product. Sub-variations below add their parts on top when their option matches.{% elif item.is_made_to_order %}When this sells, these parts are used up.{% else %}When you build this, these parts are used up. Sales take from finished stock.{% endif %}{% if group|length > 1 %} <b>Shared by all linked items.</b>{% endif %}</p>
     <div class="table-wrap"><table>
       <tr><th>Part</th><th class="num">Qty each</th><th class="num">On hand</th><th></th></tr>
       {% for line in item.parts_list %}
@@ -115,7 +116,7 @@
     <h2>Sub-variations</h2>
     <a class="btn primary" href="{{ url_for('views.option_set_new', item_id=item.id) }}">+ New sub-variation</a>
   </div>
-  <p class="small muted">For options set up in Infinite Options. Each sub-variation is "when option X is Y, use these parts". When this product sells, the parts of the sub-variation the customer chose are used up, and each sub-variation's availability is worked out from its parts.{% if item.parts_list %} A product with sub-variations doesn't use its general parts list.{% endif %}
+  <p class="small muted">Each sub-variation is "when option X is Y, use these parts". It matches options chosen in Infinite Options and the Shopify variant's own options (like "Add Dorman Hubs: Yes - Add Hubs"). When this product sells, the parts of every sub-variation that matches are used up{% if item.parts_list %}, on top of the parts list{% endif %}, and each sub-variation's availability is worked out from its parts{% if item.parts_list %} plus the parts list{% endif %}.
     {% if item.stock_group|length > 1 %}<br><b>Shared by all linked items:</b> {% for g in item.stock_group %}{{ g.name }}{{ ', ' if not loop.last }}{% endfor %}.{% endif %}</p>
   <div class="table-wrap"><table>
     <tr><th>When</th><th>Uses parts <span class="muted">(on hand)</span></th><th class="num">Can make</th><th></th></tr>
@@ -138,7 +139,7 @@
       <td class="num">
         {% if s.available <= 0 %}<span class="pill neg">0</span>{% elif item.reorder_point and s.available <= item.reorder_point %}<span class="pill low">{{ s.available }}</span>{% else %}{{ s.available }}{% endif %}
         {% if s.available <= 0 or (item.reorder_point and s.available <= item.reorder_point) %}
-        <div class="small muted">short on {% for p in s.limiting_parts %}{{ p.component.name }} ({{ p.component.on_hand }} on hand, needs {{ p.quantity }}){{ ', ' if not loop.last }}{% endfor %}</div>
+        <div class="small muted">short on {% for part, qty in s.limiting_parts %}{{ part.name }} ({{ part.on_hand }} on hand, needs {{ qty }}){{ ', ' if not loop.last }}{% endfor %}</div>
         {% endif %}
       </td>
       <td class="num" style="white-space:nowrap">

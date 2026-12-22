@@ -41,6 +41,8 @@ def _upgrade_schema():
     set_cols = {c["name"] for c in insp.get_columns("option_set")}
     set_part_cols = {c["name"] for c in insp.get_columns("option_set_part")}
     with db.engine.begin() as conn:
+        if "variant_options" not in item_cols:
+            conn.execute(text("ALTER TABLE item ADD COLUMN variant_options JSON"))
         if "bag" not in set_part_cols:
             conn.execute(text("ALTER TABLE option_set_part ADD COLUMN bag VARCHAR(80)"))
         if "is_default" not in set_cols:

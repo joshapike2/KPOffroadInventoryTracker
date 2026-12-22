@@ -128,6 +128,7 @@ class ShopifyClient:
             pageInfo { hasNextPage endCursor }
             nodes {
               id sku title inventoryQuantity
+              selectedOptions { name value }
               product { title vendor status }
               inventoryItem { id tracked }
             }
@@ -150,6 +151,13 @@ class ShopifyClient:
                         "vendor": (n["product"]["vendor"] or "").strip() or "(no vendor)",
                         "status": n["product"]["status"],
                         "quantity": n["inventoryQuantity"] or 0,
+                        # The variant's own options, minus Shopify's placeholder
+                        # for products without variants.
+                        "options": [
+                            [o["name"], o["value"]]
+                            for o in n.get("selectedOptions") or []
+                            if not (o["name"] == "Title" and o["value"] == "Default Title")
+                        ],
                     }
                 )
             if not page["pageInfo"]["hasNextPage"]:

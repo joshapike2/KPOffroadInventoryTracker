@@ -45,6 +45,9 @@ class Item(db.Model):
     shopify_variant_id = db.Column(db.String(40), unique=True)
     shopify_inventory_item_id = db.Column(db.String(40))
     shopify_title = db.Column(db.String(255))
+    # This variant's own options in Shopify, e.g. [["Add Dorman Hubs", "Yes - Add Hubs"]].
+    # Sub-variations match these as well as Infinite Options on the order.
+    variant_options = db.Column(db.JSON)
 
     brand = db.relationship("Brand", back_populates="items")
     components = db.relationship(
@@ -113,6 +116,11 @@ class Item(db.Model):
     def has_sub_variations(self):
         return bool(self.sub_variations)
 
+    def option_values(self, properties=()):
+        """What sub-variations match against: this variant's Shopify options
+        plus the options chosen on the order (Infinite Options)."""
+        return [list(o) for o in (self.variant_options or [])] + [list(p) for p in properties or []]
+
     @property
     def parts_list(self):
         """General parts list, shared across the linked-stock group. Like the
@@ -136,7 +144,9 @@ class Item(db.Model):
         """What can be sold right now. For sub-variation products, the most of
         any one sub-variation (they may share parts, so these don't add up)."""
         if self.has_sub_variations:
-            return max(s.available for s in self.sub_variations)
+            # The parts list alone counts too (an order may match no sub-variation).
+            extra = [self.buildable] if self.parts_list else []
+            return max([s.available for s in self.sub_variations] + extra)
         return self.buildable if self.parts_based else self.on_hand
 
     @property
@@ -321,6 +331,13 @@ class OptionSet(db.Model):
             for bag, contents in sorted(grouped.items())
         ]
 
+    def with_parts_list(self, parts):
+        """`parts` plus the product's parts list, which every order also uses."""
+        total = {}
+        for c, q in list(parts) + [(l.component, l.quantity) for l in self.product.components]:
+            total[c.id] = [c, total.get(c.id, [c, 0])[1] + q]
+        return [(c, q) for c, q in total.values()]
+
     @staticmethod
     def _can_make(parts):
         if not parts:
@@ -329,8 +346,9 @@ class OptionSet(db.Model):
 
     @property
     def available(self):
-        """How many of this sub-variation the parts on hand can make."""
-        return self._can_make([(p.component, p.quantity) for p in self.parts])
+        """How many of this sub-variation the parts on hand can make
+        (counting the product's parts list, which is used too)."""
+        return self._can_make(self.with_parts_list((p.component, p.quantity) for p in self.parts))
 
     @property
     def swap_choices(self):
@@ -348,6 +366,7 @@ class OptionSet(db.Model):
                 parts, _ = self.effective_parts(only=swaps)
             else:  # exactly what an order with this choice would use
                 parts, _ = self.effective_parts([[swaps[0].option_name, swaps[0].option_value]])
+            parts = self.with_parts_list(parts)
             n = self._can_make(parts)
             out.append(
                 {
@@ -361,8 +380,10 @@ class OptionSet(db.Model):
 
     @property
     def limiting_parts(self):
+        """[(component, qty)] holding back `available`."""
         n = self.available
-        return [p for p in self.parts if max(0, p.component.on_hand) // p.quantity <= n]
+        parts = self.with_parts_list((p.component, p.quantity) for p in self.parts)
+        return [(c, q) for c, q in parts if max(0, c.on_hand) // q <= n]
 
     def same_choice(self, other):
         return (self.option_name.strip().lower(), self.option_value.strip().lower()) == (

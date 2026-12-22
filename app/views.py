@@ -103,7 +103,7 @@ def dashboard():
             continue
         if i.has_sub_variations:
             for s in i.sub_variations_out:
-                sold_out.append((i, s, [(p.component, p.quantity) for p in s.limiting_parts]))
+                sold_out.append((i, s, s.limiting_parts))
         elif i.available <= 0:
             blame = [(l.component, l.quantity) for l in i.limiting_parts] if i.parts_based else None
             sold_out.append((i, None, blame))
@@ -659,10 +659,11 @@ def _seen_options(item):
     ids = [i.id for i in item.stock_group]
     lines = db.session.scalars(select(OrderLine).where(OrderLine.item_id.in_(ids))).all()
     names, values = set(), set()
-    for line in lines:
-        for n, v in line.properties:
-            names.add(n)
-            values.add(v)
+    pairs = [p for line in lines for p in line.properties]
+    pairs += [p for i in item.stock_group for p in (i.variant_options or [])]  # Shopify's own options
+    for n, v in pairs:
+        names.add(n)
+        values.add(v)
     return sorted(names), sorted(values)
 
 
@@ -878,7 +879,8 @@ def _pick_list(orders):
             if match == "":
                 row["status"] = "nomatch"
             if item.has_sub_variations:
-                row["bags"] = [b for s, _note in inventory.chosen_sub_variations(item, props) for b in s.bags(props)]
+                opts = item.option_values(props)
+                row["bags"] = [b for s, _note in inventory.chosen_sub_variations(item, opts) for b in s.bags(opts)]
             kit_key = (item.name, "(no sub-variation matched)" if match == "" else match or "")
             kits[kit_key] = kits.get(kit_key, 0) + qty
             for taken, count, _why in uses:
@@ -1100,6 +1102,7 @@ def shopify_import_apply():
             linked += 1
         item.shopify_inventory_item_id = v["inventory_item_id"]
         item.shopify_title = v["title"]
+        item.variant_options = v.get("options") or None
         if item.tracked != want:
             item.stocked = want
             if want:
@@ -1151,6 +1154,10 @@ def _product_updates(variants):
         old_brand = item.brand.name if item.brand else None
         if v["vendor"] != "(no vendor)" and v["vendor"] != old_brand:
             change("brand", old_brand or "(no brand)", v["vendor"])
+        new_opts = v.get("options") or []
+        if new_opts != (item.variant_options or []):
+            show = lambda opts: "; ".join(f"{n}: {val}" for n, val in opts) or "(none)"
+            change("options", show(item.variant_options or []), show(new_opts))
     # New variants from brands you stock (drop-ship brands' products are left out on purpose).
     stocked = {b.name for b in db.session.scalars(select(Brand).where(Brand.stocked.is_(True)))}
     out["new"] = sum(1 for v in variants if v["status"] != "ARCHIVED" and v["vendor"] in stocked
@@ -1179,7 +1186,8 @@ def shopify_update_apply():
         return redirect(url_for("views.shopify"))
     updates = _product_updates(variants)
     picked = [c for c in updates["changes"] if c["key"] in chosen and not c["blocked"]]
-    brands = {b.name: b for b in db.session.scalars(select(Brand))}
+    by_variant = {v["variant_id"]: v for v in variants}
+    brands ={b.name: b for b in db.session.scalars(select(Brand))}
     # Clear changing SKUs first so two items can trade SKUs without a clash.
     for c in picked:
         if c["field"] == "sku":
@@ -1191,6 +1199,8 @@ def shopify_update_apply():
             item.name = c["new"]
         elif c["field"] == "sku":
             item.sku = c["new"]
+        elif c["field"] == "options":
+            item.variant_options = by_variant[item.shopify_variant_id].get("options") or None
         elif c["field"] == "brand":
             if item.stocked is None:
                 item.stocked = item.stocked_effective  # keep it stocked / drop-ship as it is
@@ -1199,7 +1209,6 @@ def shopify_update_apply():
                 db.session.add(brands[c["new"]])
             item.brand = brands[c["new"]]
     # Remember Shopify's current names.
-    by_variant = {v["variant_id"]: v for v in variants}
     for item in db.session.scalars(select(Item).where(Item.shopify_variant_id.is_not(None))):
         v = by_variant.get(item.shopify_variant_id)
         if v is not None:
@@ -1211,7 +1220,8 @@ def shopify_update_apply():
         db.session.rollback()
         flash("Couldn't save: two items would end up with the same SKU. Nothing was changed.", "error")
         return redirect(url_for("views.shopify"))
-    counts = {f: sum(1 for c in picked if c["field"] == f) for f in ("name", "sku", "brand")}
-    flash(f"Updated from Shopify: {counts['name']} name(s), {counts['sku']} SKU(s), {counts['brand']} brand(s). "
+    counts = {f: sum(1 for c in picked if c["field"] == f) for f in ("name", "sku", "brand", "options")}
+    flash(f"Updated from Shopify: {counts['name']} name(s), {counts['sku']} SKU(s), {counts['brand']} brand(s), "
+          f"{counts['options']} variant option list(s). "
           "Stock counts weren't changed.", "ok")
     return redirect(url_for("views.items"))

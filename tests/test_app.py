@@ -280,15 +280,13 @@ def test_sub_variations_from_infinite_options(app, client):
     hardware = make("Hardware Pack", 6, kind="part")
     bracket_5g = make("5G4R Bracket Set", 10, kind="part")
     bracket_3g = make("3G4R Bracket Set", 1, kind="part")
-    old_part = make("Old general part", 50, kind="part")
-    kit.components = [BomLine(component=old_part, quantity=1)]  # ignored once it has sub-variations
     db.session.commit()
     s5 = sub_variation(kit, "Vehicle", "5th Gen 4Runner", (bracket_5g, 1), (hardware, 2))
     s3 = sub_variation(kit, "Vehicle", "3rd Gen 4Runner", (bracket_3g, 1), (hardware, 2))
 
     # Each sub-variation's availability comes from its own parts, and they share the hardware.
     assert (s5.available, s3.available) == (3, 1)
-    assert [p.component.name for p in s5.limiting_parts] == ["Hardware Pack"]
+    assert [c.name for c, _q in s5.limiting_parts] == ["Hardware Pack"]
     assert kit.has_sub_variations and not kit.parts_based and kit.available == 3
 
     payload = {
@@ -303,10 +301,9 @@ def test_sub_variations_from_infinite_options(app, client):
     }
     assert signed_post(client, "/webhooks/shopify/orders-create", payload).status_code == 200
     db.session.expire_all()
-    # Only the chosen sub-variation's parts are used; the general parts list and the
-    # product's own count are untouched.
+    # Only the chosen sub-variation's parts are used; the product's own count is untouched.
     assert (bracket_5g.on_hand, hardware.on_hand, bracket_3g.on_hand) == (8, 2, 1)
-    assert (old_part.on_hand, kit.on_hand) == (50, 0)
+    assert kit.on_hand == 0
     assert (s5.available, s3.available) == (1, 1)
     line = db.session.query(OrderLine).one()
     assert line.option_match == "Vehicle: 5th Gen 4Runner"
@@ -323,7 +320,7 @@ def test_sub_variations_from_infinite_options(app, client):
     assert "(none matched)" in client.get("/orders.csv").data.decode()
 
     detail = client.get(f"/items/{kit.id}").data
-    assert b"Sub-variations" in detail and b"5th Gen 4Runner" in detail and b"Parts list" not in detail
+    assert b"Sub-variations" in detail and b"5th Gen 4Runner" in detail and b"(main parts)" in detail
     assert b"sub-variations " in client.get("/items").data
 
     # Selling the last hardware puts both sub-variations out; the dashboard lists each.
@@ -518,6 +515,109 @@ def test_default_sub_variation_when_option_not_chosen(app, client):
         "set_component": [str(octagon.id)], "set_qty": ["4"]})
     db.session.expire_all()
     assert full.is_default and not cams.is_default
+
+
+def test_shopify_variant_options_and_main_parts(app, client, monkeypatch):
+    """Spindle kits: four Shopify variants linked together, sharing a main parts
+    list, with extra parts added by each variant's own Shopify options."""
+    from app import views
+    from app.inventory import link_stock
+    from app.models import OrderLine
+
+    bearing, seal = make("Wheel Bearing", 20, kind="part"), make("Wheel Seal", 20, kind="part")
+    hub, gusset = make("Dorman Hub", 10, kind="part"), make("Spindle Gusset Set", 3, kind="part")
+    HUBS, GUSSETS = "Add Dorman Hubs", "Add Heavy Friction Works Spindle Gussets"
+    kits = {}
+    for vid, h, g in [("61", "No", "No"), ("62", "Yes - Add Hubs", "No"),
+                      ("63", "No", "Yes - Add Spindle Gussets"), ("64", "Yes - Add Hubs", "Yes - Add Spindle Gussets")]:
+        kits[vid] = make(f"Spindle Rebuild Kit - {h} / {g}", 0, shopify_variant_id=vid,
+                         variant_options=[[HUBS, h], [GUSSETS, g]])
+    root = kits["61"]
+    link_stock([kits[v] for v in ("62", "63", "64")], root)
+    root.made_to_order = True
+    root.components = [BomLine(component=bearing, quantity=2), BomLine(component=seal, quantity=2)]
+    db.session.commit()
+
+    # The sub-variation form suggests the Shopify option names and choices.
+    form = client.get(f"/items/{kits['64'].id}/sub-variations/new").data.decode()
+    assert f'<option value="{HUBS}">' in form and '<option value="Yes - Add Hubs">' in form
+    client.post(f"/items/{kits['64'].id}/sub-variations/new", data={
+        "option_name": HUBS, "option_value": "Yes - Add Hubs", "set_component": [str(hub.id)], "set_qty": ["2"]})
+    client.post(f"/items/{kits['64'].id}/sub-variations/new", data={
+        "option_name": GUSSETS, "option_value": "Yes - Add Spindle Gussets",
+        "set_component": [str(gusset.id)], "set_qty": ["1"]})
+    db.session.expire_all()
+    hubs_set = next(s for s in root.option_sets if s.option_name == HUBS)
+    # Availability counts the main parts too: 20 bearings / 2 = 10, 10 hubs / 2 = 5.
+    assert hubs_set.available == 5 and root.available == 10
+
+    detail = client.get(f"/items/{kits['63'].id}").data.decode()
+    assert "Shopify options:" in detail and "Yes - Add Spindle Gussets" in detail
+    assert "(main parts)" in detail and "Wheel Bearing" in detail
+
+    def sell(oid, vid):
+        signed_post(client, "/webhooks/shopify/orders-create", {
+            "id": oid, "name": f"#{oid}", "cancelled_at": None,
+            "line_items": [{"variant_id": int(vid), "quantity": 1, "properties": []}]})
+        db.session.expire_all()
+        return db.session.query(OrderLine).filter(OrderLine.order.has(shopify_order_id=str(oid))).one().option_match
+
+    assert sell(1, "61") == "Parts list only"
+    assert (bearing.on_hand, seal.on_hand, hub.on_hand, gusset.on_hand) == (18, 18, 10, 3)
+    assert sell(2, "62") == f"{HUBS}: Yes - Add Hubs"
+    assert (bearing.on_hand, hub.on_hand, gusset.on_hand) == (16, 8, 3)
+    assert sell(3, "64") == f"{HUBS}: Yes - Add Hubs; {GUSSETS}: Yes - Add Spindle Gussets"
+    assert (bearing.on_hand, seal.on_hand, hub.on_hand, gusset.on_hand) == (14, 14, 6, 2)
+    assert root.on_hand == 0  # the kits' own count isn't used
+
+    # The Part Picker agrees.
+    orders = [{"id": "9", "name": "#9", "created_at": "2026-12-22T10:00:00Z", "status": "UNFULFILLED",
+               "line_items": [{"name": "kit", "variant_id": "63", "sku": None, "quantity": 2, "properties": []}]}]
+    grab, kits_list, rows = views._pick_list(orders)
+    assert {(g["item"].name, g["qty"]) for g in grab} == {("Wheel Bearing", 4), ("Wheel Seal", 4),
+                                                           ("Spindle Gusset Set", 2)}
+    assert rows[0]["status"] == "ok"
+
+
+def test_variant_options_from_shopify(app, client, monkeypatch):
+    from app import views
+
+    kit = make("Spindle Kit - Yes / No", 0, kind="product", shopify_variant_id="71", shopify_title="Spindle Kit - Yes / No")
+    plain = make("Sticker", 0, kind="product", shopify_variant_id="72", shopify_title="Sticker")
+    db.session.commit()
+
+    class Fake:
+        def variants(self):
+            v = lambda vid, title, opts: {"variant_id": vid, "inventory_item_id": "9", "tracked": True, "sku": None,
+                                          "title": title, "vendor": "(no vendor)", "status": "ACTIVE",
+                                          "quantity": 0, "options": opts}
+            return [v("71", "Spindle Kit - Yes / No", [["Add Hubs", "Yes"], ["Add Gussets", "No"]]),
+                    v("72", "Sticker", [])]
+
+    monkeypatch.setattr(views.ShopifyClient, "from_config", classmethod(lambda cls: Fake()))
+    page = client.post("/shopify/update-products").data.decode()
+    assert "Variant options" in page and "Add Hubs: Yes; Add Gussets: No" in page
+    assert f"{plain.id}:options" not in page  # no options, nothing to change
+    client.post("/shopify/update-products/apply", data={"change": [f"{kit.id}:options"]})
+    db.session.expire_all()
+    assert kit.variant_options == [["Add Hubs", "Yes"], ["Add Gussets", "No"]] and plain.variant_options is None
+    assert "Everything matches Shopify" in client.post("/shopify/update-products").data.decode()
+
+
+def test_shopify_variants_read_selected_options(app, monkeypatch):
+    from app import shopify as shopify_mod
+
+    node = lambda vid, opts: {"id": f"gid://shopify/ProductVariant/{vid}", "sku": "", "title": "x",
+                              "inventoryQuantity": 0, "selectedOptions": opts,
+                              "product": {"title": "P", "vendor": "V", "status": "ACTIVE"},
+                              "inventoryItem": {"id": "gid://shopify/InventoryItem/1", "tracked": True}}
+    page = {"productVariants": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": [
+        node(1, [{"name": "Add Hubs", "value": "Yes"}]),
+        node(2, [{"name": "Title", "value": "Default Title"}])]}}
+    client = shopify_mod.ShopifyClient.__new__(shopify_mod.ShopifyClient)
+    monkeypatch.setattr(client, "graphql", lambda q, v=None: page, raising=False)
+    got = client.variants()
+    assert [v["options"] for v in got] == [[["Add Hubs", "Yes"]], []]
 
 
 def test_bags_to_make(app, client, monkeypatch):
