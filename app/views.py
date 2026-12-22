@@ -12,7 +12,7 @@ from flask import (
     session,
     url_for,
 )
-from sqlalchemy import func, or_, select
+from sqlalchemy import BigInteger, cast, func, or_, select
 from sqlalchemy.exc import IntegrityError
 
 from . import inventory
@@ -38,6 +38,16 @@ bp = Blueprint("views", __name__)
 
 
 # ---- helpers ----------------------------------------------------------------
+
+
+def _order_number():
+    """Shopify's order id as a number. It goes up with each new order, so it
+    sorts orders by when they were placed (not when the app recorded them)."""
+    return cast(ProcessedOrder.shopify_order_id, BigInteger)
+
+
+def _newest_first():
+    return _order_number().desc(), ProcessedOrder.id.desc()
 
 
 def _int(value, default=0):
@@ -114,7 +124,7 @@ def dashboard():
         select(Movement).order_by(Movement.id.desc()).limit(12)
     ).all()
     orders = db.session.scalars(
-        select(ProcessedOrder).order_by(ProcessedOrder.id.desc()).limit(8)
+        select(ProcessedOrder).order_by(*_newest_first()).limit(8)
     ).all()
     return render_template(
         "dashboard.html",
@@ -607,7 +617,7 @@ def orders():
     recent = db.session.scalars(
         select(ProcessedOrder)
         .where(ProcessedOrder.processed_at >= _since(days))
-        .order_by(ProcessedOrder.id.desc())
+        .order_by(*_newest_first())
         .limit(300)
     ).all()
     if q:
@@ -630,7 +640,7 @@ def orders_csv():
         select(OrderLine, ProcessedOrder)
         .join(ProcessedOrder)
         .where(ProcessedOrder.processed_at >= _since(days))
-        .order_by(ProcessedOrder.id, OrderLine.id)
+        .order_by(_order_number(), ProcessedOrder.id, OrderLine.id)
     ).all()
     names = []
     for line, _ in rows:
@@ -971,7 +981,7 @@ def activity():
 def shopify():
     cfg = current_app.config
     orders = db.session.scalars(
-        select(ProcessedOrder).order_by(ProcessedOrder.id.desc()).limit(25)
+        select(ProcessedOrder).order_by(*_newest_first()).limit(25)
     ).all()
     linked = db.session.scalar(select(func.count(Item.id)).where(Item.shopify_variant_id.is_not(None)))
     return render_template(

@@ -1488,3 +1488,16 @@ def test_new_item_shortcuts(app, client):
     r = client.post("/items/new?kind=part", data={"kind": "part", "name": "Washer B"})
     assert "/items/new" not in r.headers["Location"]
     assert {i.name for i in db.session.scalars(db.select(Item))} >= {"Washer A", "Washer B"}
+
+
+def test_orders_listed_by_when_placed(app, client):
+    make("Shirt", 10, shopify_variant_id="950")
+    # #1330 is recorded first; #1225 (placed earlier) is caught up later.
+    for oid, name in [(5300, "#1330"), (5225, "#1225"), (5310, "#1331")]:
+        apply_order({"id": oid, "name": name, "line_items": [{"variant_id": 950, "quantity": 1}]})
+    page = client.get("/orders").data.decode()
+    assert page.index("#1331") < page.index("#1330") < page.index("#1225")
+    shopify_page = client.get("/shopify").data.decode()
+    assert shopify_page.index("#1331") < shopify_page.index("#1330") < shopify_page.index("#1225")
+    csv = client.get("/orders.csv").data.decode()
+    assert csv.index("#1225") < csv.index("#1330") < csv.index("#1331")
