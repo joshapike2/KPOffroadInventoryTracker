@@ -1,7 +1,13 @@
 {% extends "base.html" %}
 {% block title %}Shopify{% endblock %}
 {% block content %}
-<h1>Shopify</h1>
+<div class="head">
+  <h1>Shopify</h1>
+  <div class="actions">
+    <form class="inline" method="post" action="{{ url_for('views.shopify_sync_orders') }}"><button class="primary" title="Record any orders Shopify didn't send">Sync orders</button></form>
+  </div>
+</div>
+<p class="small muted">Last order sync: {{ last_sync or 'never' }}. Orders normally arrive on their own; Sync orders catches any Shopify didn't send and is always safe to run (orders already counted are skipped).</p>
 
 <div class="grid">
   <section class="panel">
@@ -40,12 +46,6 @@
     <form method="post" action="{{ url_for('views.shopify_register_webhooks') }}"><button class="primary">Register webhooks</button></form>
   </section>
 
-  <section class="panel">
-    <h2>Catch up on orders</h2>
-    <p class="small muted">Fetches recent orders and applies any a webhook missed. Orders already counted are skipped, so this is always safe to run. It never looks before tracking started ({{ tracking_started }}).</p>
-    <p class="small">Last sync: {{ last_sync or 'never' }}</p>
-    <form method="post" action="{{ url_for('views.shopify_sync_orders') }}"><button>Sync orders now</button></form>
-  </section>
 </div>
 
 <section class="panel">

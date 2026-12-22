@@ -4,7 +4,7 @@
 <div class="head">
   <h1>Part Picker</h1>
   <div class="actions no-print">
-    <a class="btn" href="{{ url_for('views.picker') }}">Refresh</a>
+    <form class="inline" method="post" action="{{ url_for('views.shopify_sync_orders') }}"><input type="hidden" name="next" value="{{ url_for('views.picker') }}"><button title="Record any orders Shopify didn't send, then reload this list">Sync orders</button></form>
     <button type="button" onclick="window.print()">Print</button>
   </div>
 </div>
@@ -21,7 +21,7 @@
   <div class="stat"><b>{{ grab|length }}</b><span>different things to grab</span></div>
   {% if problems %}<div class="stat"><b class="neg-t">{{ problems|length }}</b><span>lines to check (see below)</span></div>{% endif %}
 </div>
-<p class="small muted">From Shopify, {{ loaded_at|when }}. Fulfilled orders, and pickups marked Ready for pickup, drop off the list. Quantities only count what's still unfulfilled.</p>
+<p class="small muted">Loaded fresh from Shopify every time this page opens ({{ loaded_at|when }}). Fulfilled orders, and pickups marked Ready for pickup, drop off the list. Quantities only count what's still unfulfilled.</p>
 {% if pickup_unknown %}<div class="flash error">The app can't see which pickup orders are marked Ready for pickup, so they're all included. Give the app the <code>read_merchant_managed_fulfillment_orders</code> permission in the Shopify Dev Dashboard.</div>{% endif %}
 
 <section class="panel">

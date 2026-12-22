@@ -1023,6 +1023,9 @@ def shopify_register_webhooks():
 
 @bp.post("/shopify/sync-orders")
 def shopify_sync_orders():
+    # Go back to the page the button was on (only pages within this app).
+    nxt = request.form.get("next") or ""
+    back = nxt if nxt.startswith("/") and not nxt.startswith("//") else url_for("views.shopify")
     started = Setting.get("tracking_started_at")
     last = Setting.get("last_order_sync")
     # Look back a day past the last sync to catch anything a webhook missed.
@@ -1035,7 +1038,7 @@ def shopify_sync_orders():
         orders = ShopifyClient.from_config().orders_since(since)
     except ShopifyError as e:
         flash(str(e), "error")
-        return redirect(url_for("views.shopify"))
+        return redirect(back)
     new = 0
     for order in orders:
         result = inventory.apply_order(order, source="sync")
@@ -1045,8 +1048,11 @@ def shopify_sync_orders():
             inventory.cancel_order(order)
     Setting.put("last_order_sync", now)
     db.session.commit()
-    flash(f"Checked {len(orders)} order(s) since {since}; {new} were new.", "ok")
-    return redirect(url_for("views.shopify"))
+    if new:
+        flash(f"Orders synced: {new} new order(s) recorded and their parts taken off the counts.", "ok")
+    else:
+        flash(f"Orders synced: everything was already up to date ({len(orders)} recent order(s) checked).", "ok")
+    return redirect(back)
 
 
 @bp.post("/shopify/import")

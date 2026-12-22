@@ -1407,12 +1407,19 @@ def test_shopify_import_and_sync(app, client, monkeypatch):
     client.post("/shopify/import/apply", data={"shown_variant": shown, "stock_variant": ["1"]})
     db.session.expire_all()
     assert shanker.tracked
-    client.post("/shopify/sync-orders")
-    client.post("/shopify/sync-orders")
+    r = client.post("/shopify/sync-orders", follow_redirects=True)
+    assert "1 new order(s) recorded" in r.data.decode()
+    # From the Part Picker or Orders page, it comes back to that page; nothing new this time.
+    r = client.post("/shopify/sync-orders", data={"next": "/orders?days=30"})
+    assert r.headers["Location"].endswith("/orders?days=30")
+    assert "already up to date" in client.get("/orders").data.decode()
+    assert client.post("/shopify/sync-orders", data={"next": "//evil.example"}).headers["Location"].endswith("/shopify")
     db.session.expire_all()
     assert shanker.on_hand == 10
     assert existing.on_hand == 40
-    assert b"Finish" in client.get("/orders").data
+    page = client.get("/orders").data.decode()
+    assert "Finish" in page and 'action="/shopify/sync-orders"' in page
+    assert 'action="/shopify/sync-orders"' in client.get("/shopify").data.decode()
 
 
 def test_login_required_when_password_set(tmp_path):
