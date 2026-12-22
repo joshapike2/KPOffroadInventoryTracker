@@ -22,6 +22,7 @@ h2 { font-size: 1.1rem; margin: 0 0 10px; }
 .top nav { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
 .top nav a { padding: 6px 10px; border-radius: 6px; color: var(--muted); }
 .top nav a.on, .top nav a:hover { background: var(--bg); color: var(--ink); text-decoration: none; }
+.top nav a.new { border: 1px solid var(--line); color: var(--ink); }
 .banner { padding: 8px 16px; font-size: .9rem; }
 .warn { background: var(--warn-bg); color: var(--warn); }
 .flash { padding: 10px 14px; border-radius: 8px; margin-bottom: 14px; }

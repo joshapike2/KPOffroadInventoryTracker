@@ -1283,3 +1283,15 @@ def test_update_products_from_shopify(app, client, monkeypatch):
     # The kit left unticked is still offered next time; applied ones are gone.
     page = client.post("/shopify/update-products").data.decode()
     assert f'value="{custom.id}:name"' in page and f"{renamed_var.id}:name" not in page
+
+
+def test_new_item_shortcuts(app, client):
+    page = client.get("/brands").data.decode()  # any page has the shortcuts
+    assert 'href="/items/new?kind=product" class="new"' in page and 'href="/items/new?kind=part" class="new"' in page
+    form = client.get("/items/new?kind=part").data.decode()
+    assert "Save and add another part" in form
+    r = client.post("/items/new?kind=part", data={"kind": "part", "name": "Washer A", "another": "1"})
+    assert r.status_code == 302 and r.headers["Location"].endswith("/items/new?kind=part")
+    r = client.post("/items/new?kind=part", data={"kind": "part", "name": "Washer B"})
+    assert "/items/new" not in r.headers["Location"]
+    assert {i.name for i in db.session.scalars(db.select(Item))} >= {"Washer A", "Washer B"}

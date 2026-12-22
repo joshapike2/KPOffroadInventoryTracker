@@ -320,6 +320,8 @@ def item_new():
         link_msg = _apply_links(item, request.form)
         db.session.commit()
         flash(f"Added {item.name}." + (f" {link_msg}" if link_msg else ""), "ok")
+        if request.form.get("another"):
+            return redirect(url_for("views.item_new", kind=item.kind))
         return redirect(url_for("views.item_detail", item_id=item.id))
     return render_template("item_form.html", **_form_context(item))
 

@@ -115,6 +115,7 @@
   </section>
   <div class="actions">
     <button class="primary">Save</button>
+    {% if not item.id %}<button name="another" value="1">Save and add another {{ item.kind }}</button>{% endif %}
     <a class="btn" href="{{ url_for('views.item_detail', item_id=item.id) if item.id else url_for('views.items') }}">Cancel</a>
   </div>
 </form>

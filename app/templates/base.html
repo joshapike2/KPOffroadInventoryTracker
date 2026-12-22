@@ -19,6 +19,8 @@
       <a href="{{ url_for('views.brands') }}" class="{{ 'on' if ep.startswith('views.brand') }}">Brands</a>
       <a href="{{ url_for('views.activity') }}" class="{{ 'on' if ep == 'views.activity' }}">Activity</a>
       <a href="{{ url_for('views.shopify') }}" class="{{ 'on' if ep.startswith('views.shopify') }}">Shopify</a>
+      <a href="{{ url_for('views.item_new', kind='product') }}" class="new">+ New product</a>
+      <a href="{{ url_for('views.item_new', kind='part') }}" class="new">+ New part</a>
       {% if config.APP_PASSWORD %}
       <form method="post" action="{{ url_for('views.logout') }}" class="inline"><button class="link">Log out</button></form>
       {% endif %}
