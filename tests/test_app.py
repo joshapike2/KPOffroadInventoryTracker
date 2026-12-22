@@ -673,6 +673,46 @@ def test_or_choices_in_sub_variations_and_swaps(app, client):
     assert sell(4, ("Vehicle", "3rd Gen 4Runner")) == ""  # neither: flagged
 
 
+def test_swap_with_several_part_changes(app, client):
+    from app.models import OrderLine
+
+    octagon, ss_oct = make("Octagon", 20, kind="part"), make("SS Octagon", 20, kind="part")
+    nut, ss_nut = make("Nut", 20, kind="part"), make("SS Nut", 20, kind="part")
+    tool = make("Alignment Tool", 5, kind="part")
+    kit = make("Kit", 0, shopify_variant_id="890")
+    db.session.commit()
+
+    # The browser sends each part change with its swap's condition (two for Stainless, one for the tool).
+    client.post(f"/items/{kit.id}/sub-variations/new", data={
+        "option_name": "Kit", "option_value": ["Full"],
+        "set_component": [str(octagon.id), str(nut.id)], "set_qty": ["4", "2"],
+        "swap_name": ["Octagons", "Octagons", "Alignment Tool"],
+        "swap_value": ["Stainless", "Stainless", "Yes"],
+        "swap_replace": [str(octagon.id), str(nut.id), ""],
+        "swap_with": [str(ss_oct.id), str(ss_nut.id), str(tool.id)],
+        "swap_qty": ["", "", "1"]})
+    s = kit.option_sets[0]
+    assert len(s.swaps) == 3
+
+    # The edit form shows one swap for Stainless with two part changes, and one for the tool.
+    form = client.get(f"/items/{kit.id}/sub-variations/{s.id}").data.decode()
+    swaps_html = form.split('id="swap-rows"')[1].split('id="swap-template"')[0]
+    assert swaps_html.count('class="swap-cond-name"') == 2
+    assert swaps_html.count('class="row swap-line"') == 3
+    assert "+ another part" in form
+
+    # On the product page both changes are listed under one "if".
+    detail = client.get(f"/items/{kit.id}").data.decode()
+    assert detail.count("<b>Octagons: Stainless</b>") == 1
+    assert "replace Octagon with SS Octagon" in detail and "replace Nut with SS Nut" in detail
+
+    apply_order({"id": 1, "name": "#1", "line_items": [{"variant_id": 890, "quantity": 1, "properties": [
+        {"name": "Kit", "value": "Full"}, {"name": "Octagons", "value": "Stainless"}]}]})
+    db.session.expire_all()
+    assert (octagon.on_hand, ss_oct.on_hand, nut.on_hand, ss_nut.on_hand, tool.on_hand) == (20, 16, 20, 18, 5)
+    assert db.session.query(OrderLine).one().option_match == "Kit: Full + Octagons: Stainless"
+
+
 def test_bags_to_make(app, client, monkeypatch):
     from app import views
     from app.models import OptionSetSwap

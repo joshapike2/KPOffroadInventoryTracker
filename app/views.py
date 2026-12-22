@@ -680,6 +680,16 @@ def _raw_swap_rows(form):
     return out
 
 
+def _group_swaps(rows):
+    """Swap rows [(name, value, replace_id, with_id, qty)] grouped by condition, for
+    the form: [(name, value, [(replace_id, with_id, qty), ...])], first-seen order."""
+    groups = {}
+    for name, value, rep, wth, qty in rows:
+        key = (name.strip().lower(), frozenset(c.lower() for c in split_choices(value)))
+        groups.setdefault(key, (name, value, []))[2].append((rep, wth, qty))
+    return list(groups.values())
+
+
 def _parse_swaps(form, wanted_parts):
     """Validated swap rows (blank rows skipped) and an error message or None."""
     rows = []
@@ -785,17 +795,17 @@ def _option_set_form(item, option_set):
         # Re-show what was typed.
         form = {"option_name": name, "option_value": value, "is_default": bool(request.form.get("is_default")),
                 "rows": [(_int(c, None), _int(q, 1), _bag_name(b) or "") for c, q, b in _part_rows(request.form)],
-                "swaps": _raw_swap_rows(request.form)}
+                "swap_groups": _group_swaps(_raw_swap_rows(request.form))}
     else:
         form = {
             "option_name": option_set.option_name if option_set else "",
             "option_value": option_set.option_value if option_set else "",
             "is_default": option_set.is_default if option_set else False,
             "rows": [(p.component_id, p.quantity, p.bag or "") for p in option_set.parts] if option_set else [],
-            "swaps": [
+            "swap_groups": _group_swaps([
                 (w.option_name, w.option_value, w.replace_id, w.with_id, w.quantity)
                 for w in option_set.swaps
-            ] if option_set else [],
+            ]) if option_set else [],
         }
     seen_names, seen_values = _seen_options(item)
     return render_template(

@@ -35,25 +35,37 @@
 </span>
 {% endmacro %}
 
-{% macro swap_row(name='', value='', replace_id=none, with_id=none, qty=none) %}
+{# One part change within a swap. The swap's condition is copied into the
+   hidden fields when the form is saved, so each line is stored as its own swap. #}
+{% macro swap_line(replace_id=none, with_id=none, qty=none) %}
+<div class="row swap-line" style="margin-top:6px">
+  <input type="hidden" name="swap_name"><input type="hidden" name="swap_value">
+  <span class="small muted">replace</span>
+  <select name="swap_replace" class="swap-select" style="flex:1 1 200px" aria-label="Part to replace">{{ part_options(replace_id, '(nothing, just add)') }}</select>
+  <span class="small muted">with</span>
+  <select name="swap_with" class="swap-select" style="flex:1 1 200px" aria-label="Part to use instead">{{ part_options(with_id, '(nothing, just remove)') }}</select>
+  <input name="swap_qty" type="number" min="1" value="{{ qty or '' }}" placeholder="same qty" style="width:100px" aria-label="Quantity per unit">
+  <button type="button" class="link danger small" title="Remove this part change" onclick="removeSwapLine(this)">×</button>
+</div>
+{% endmacro %}
+
+{% macro swap_row(name='', value='', lines=[]) %}
 <div class="swap-row panel" style="padding:10px; margin-bottom:8px">
   <div class="row">
     <span class="small muted">If</span>
-    <input name="swap_name" list="opt-names" value="{{ name }}" placeholder="Option, e.g. Octagons" style="flex:1 1 150px" aria-label="Swap option name">
+    <input class="swap-cond-name" list="opt-names" value="{{ name }}" placeholder="Option, e.g. Octagons" style="flex:1 1 150px" aria-label="Swap option name">
     <span class="small muted">is</span>
-    <input type="hidden" name="swap_value" value="{{ value }}">
     <span class="choices row" style="flex:2 1 300px; gap:6px">
       {% for c in (split_choices(value) or ['']) %}{% if not loop.first %}<span class="small muted or">or</span>{% endif %}{{ choice_input(c, 'swap-choice', 'Choice, e.g. Stainless', 'Swap choice') }}{% endfor %}
       <button type="button" class="small" onclick="addChoice(this, 'swap-choice', 'Swap choice', null)">+ or</button>
     </span>
   </div>
-  <div class="row" style="margin-top:6px">
-    <span class="small muted">replace</span>
-    <select name="swap_replace" class="swap-select" style="flex:1 1 200px" aria-label="Part to replace">{{ part_options(replace_id, '(nothing, just add)') }}</select>
-    <span class="small muted">with</span>
-    <select name="swap_with" class="swap-select" style="flex:1 1 200px" aria-label="Part to use instead">{{ part_options(with_id, '(nothing, just remove)') }}</select>
-    <input name="swap_qty" type="number" min="1" value="{{ qty or '' }}" placeholder="same qty" style="width:100px" aria-label="Quantity per unit">
-    <button type="button" class="link danger" onclick="removeSwapRow(this)">Remove</button>
+  <div class="swap-lines">
+    {% for r, w, q in (lines or [(none, none, none)]) %}{{ swap_line(r, w, q) }}{% endfor %}
+  </div>
+  <div class="row" style="margin-top:6px; justify-content:space-between">
+    <button type="button" class="small" onclick="addSwapLine(this)">+ another part</button>
+    <button type="button" class="link danger" onclick="removeSwapRow(this)">Remove swap</button>
   </div>
 </div>
 {% endmacro %}
@@ -102,11 +114,12 @@
   <button type="button" onclick="addSetRow()">+ Add part</button>
 
   <h2 style="margin-top:20px">Swaps (optional)</h2>
-  <p class="small muted">Change the parts above when the customer picks another option, for example "If <i>Octagons</i> is <i>Stainless</i>, replace <i>Mild steel octagon</i> with <i>Stainless octagon</i>". Use <b>+ or</b> for a swap that applies to several choices. Leave the quantity blank to use the same quantity as the part it replaces. The part being replaced must be in the parts above.</p>
+  <p class="small muted">Change the parts above when the customer picks another option, for example "If <i>Octagons</i> is <i>Stainless</i>, replace <i>Mild steel octagon</i> with <i>Stainless octagon</i>". Use <b>+ another part</b> to change several parts for the same choice, and <b>+ or</b> for a swap that applies to several choices. Leave the quantity blank to use the same quantity as the part it replaces. The part being replaced must be in the parts above.</p>
   <div id="swap-rows">
-    {% for n, v, r, w, q in form.swaps %}{{ swap_row(n, v, r, w, q) }}{% endfor %}
+    {% for n, v, lines in form.swap_groups %}{{ swap_row(n, v, lines) }}{% endfor %}
   </div>
   <template id="swap-template">{{ swap_row() }}</template>
+  <template id="swap-line-template">{{ swap_line() }}</template>
   <button type="button" onclick="addSwapRow()">+ Add swap</button>
   {% else %}
   <p class="muted">No parts yet. Create some first (Items → New part).</p>
@@ -147,11 +160,15 @@
     const firstInput = box.querySelector('.choice input');
     if (firstInput.name === 'option_value') firstInput.required = true;
   }
-  // Each swap's choices are sent as one value: "A | B".
+  // Each part change is sent with its swap's condition; choices as one value "A | B".
   document.querySelector('form.panel').addEventListener('submit', function () {
-    document.querySelectorAll('.swap-row').forEach(function (row) {
+    document.querySelectorAll('#swap-rows .swap-row').forEach(function (row) {
+      const name = row.querySelector('.swap-cond-name').value.trim();
       const vals = Array.from(row.querySelectorAll('.swap-choice')).map(i => i.value.trim()).filter(Boolean);
-      row.querySelector('input[name="swap_value"]').value = vals.join(' | ');
+      row.querySelectorAll('.swap-line').forEach(function (line) {
+        line.querySelector('input[name="swap_name"]').value = name;
+        line.querySelector('input[name="swap_value"]').value = vals.join(' | ');
+      });
     });
   });
 </script>
@@ -211,13 +228,26 @@
   }
   const swapRows = document.getElementById('swap-rows');
   const swapTpl = document.getElementById('swap-template');
+  const swapLineTpl = document.getElementById('swap-line-template');
   function addSwapRow() {
     swapRows.appendChild(swapTpl.content.cloneNode(true));
     refresh();
-    swapRows.lastElementChild.querySelector('input').focus();
+    swapRows.lastElementChild.querySelector('.swap-cond-name').focus();
   }
   function removeSwapRow(btn) {
     btn.closest('.swap-row').remove();
+  }
+  function addSwapLine(btn) {
+    const lines = btn.closest('.swap-row').querySelector('.swap-lines');
+    lines.appendChild(swapLineTpl.content.cloneNode(true));
+    refresh();
+    lines.lastElementChild.querySelector('select').focus();
+  }
+  function removeSwapLine(btn) {
+    const line = btn.closest('.swap-line');
+    const row = line.closest('.swap-row');
+    if (row.querySelectorAll('.swap-line').length === 1) { row.remove(); return; }
+    line.remove();
   }
   rows.addEventListener('change', refresh);
   ['input', 'change'].forEach(ev => [pf.q, pf.kind, pf.brand].forEach(el => el.addEventListener(ev, refresh)));
