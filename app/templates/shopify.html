@@ -28,6 +28,12 @@
   </section>
 
   <section class="panel">
+    <h2>Update products from Shopify</h2>
+    <p class="small muted">Rechecks products already in the app and shows any changed names (including variation names), SKUs and brands for you to copy over. Counts, parts lists and sub-variations stay as they are.</p>
+    <form method="post" action="{{ url_for('views.shopify_update_preview') }}"><button class="primary">Check for updates</button></form>
+  </section>
+
+  <section class="panel">
     <h2>2. Turn on automatic updates</h2>
     <p class="small muted">Registers webhooks so Shopify tells this app about every new and cancelled order. This changes nothing in your store. Requires <code>APP_URL</code> to be this app's public address.</p>
     <p class="small">Order created → <code>{{ webhook_base }}/orders-create</code><br>Order cancelled → <code>{{ webhook_base }}/orders-cancelled</code></p>

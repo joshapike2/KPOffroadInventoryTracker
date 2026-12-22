@@ -1232,3 +1232,54 @@ def test_login_required_when_password_set(tmp_path):
     assert c.get("/items").status_code == 200
     # Webhooks stay reachable (they are protected by their signature instead).
     assert c.post("/webhooks/shopify/orders-create", data=b"{}").status_code == 401
+
+
+def test_update_products_from_shopify(app, client, monkeypatch):
+    from app import views
+
+    ours, drop = Brand(name="Our Shop", stocked=True), Brand(name="Old Vendor", stocked=False)
+    db.session.add_all([ours, drop])
+    renamed_var = make("Bump Stop Kit - 2 inch", 5, kind="product", shopify_variant_id="11", sku="BS-2",
+                       brand=ours, shopify_title="Bump Stop Kit - 2 inch")
+    custom = make("07-09 FJ Alignment Kit", 0, kind="product", shopify_variant_id="12", brand=ours,
+                  shopify_title="Alignment Kit - 07-09 FJ")
+    moved = make("Shock", 0, kind="product", shopify_variant_id="13", brand=drop, sku="SH-1",
+                 shopify_title="Shock")
+    taken = make("Other", 0, kind="part", sku="TAKEN")
+    clash = make("Sticker", 2, kind="product", shopify_variant_id="14", sku="ST", brand=ours, shopify_title="Sticker")
+    gone = make("Old Hat", 1, kind="product", shopify_variant_id="15", brand=ours, shopify_title="Old Hat")
+    db.session.commit()
+
+    class Fake:
+        def variants(self):
+            v = lambda vid, title, sku, vendor, status="ACTIVE": {
+                "variant_id": vid, "inventory_item_id": "9" + vid, "tracked": True, "sku": sku,
+                "title": title, "vendor": vendor, "status": status, "quantity": 99}
+            return [v("11", "Bump Stop Kit - 2.0 inch", "BS-2", "Our Shop"),
+                    v("12", "Alignment Kit - 07-09 FJ Cruiser", None, "Our Shop"),
+                    v("13", "Shock", "SH-1", "New Vendor"),
+                    v("14", "Sticker", "TAKEN", "Our Shop", status="ARCHIVED"),
+                    v("16", "Brand New Thing", "BNT", "Our Shop"),
+                    v("17", "Drop-ship Thing", "DST", "Old Vendor")]
+
+    monkeypatch.setattr(views.ShopifyClient, "from_config", classmethod(lambda cls: Fake()))
+    page = client.post("/shopify/update-products").data.decode()
+    assert "Bump Stop Kit - 2.0 inch" in page
+    assert f'value="{renamed_var.id}:name" checked' in page       # changes start ticked
+    assert f'value="{custom.id}:name" checked' in page
+    assert f'value="{moved.id}:brand" checked' in page
+    assert "Other already has this SKU" in page                    # can't take another item's SKU
+    assert "Old Hat</a> is no longer in Shopify" in page and "Sticker</a> is archived in Shopify" in page
+    assert "1 product variant from brands you stock isn" in page  # not the drop-ship one
+
+    client.post("/shopify/update-products/apply", data={"change": [
+        f"{renamed_var.id}:name", f"{moved.id}:brand", f"{clash.id}:sku"]})
+    db.session.expire_all()
+    assert renamed_var.name == "Bump Stop Kit - 2.0 inch" and renamed_var.on_hand == 5
+    assert custom.name == "07-09 FJ Alignment Kit" and custom.shopify_title == "Alignment Kit - 07-09 FJ Cruiser"
+    assert moved.brand.name == "New Vendor" and moved.tracked is False  # still drop-ship
+    assert clash.sku == "ST" and taken.sku == "TAKEN"
+    assert gone.name == "Old Hat"
+    # The kit left unticked is still offered next time; applied ones are gone.
+    page = client.post("/shopify/update-products").data.decode()
+    assert f'value="{custom.id}:name"' in page and f"{renamed_var.id}:name" not in page

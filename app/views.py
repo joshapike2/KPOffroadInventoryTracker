@@ -1112,3 +1112,104 @@ def shopify_import_apply():
         parts.append(f"marked {dropped} as drop-shipped")
     flash(", ".join(parts) + ".", "ok")
     return redirect(url_for("views.items"))
+
+
+def _product_updates(variants):
+    """Compare items linked to Shopify with Shopify's current products.
+
+    Returns {"changes": [...], "gone": [items], "archived": [(item, title)], "new": n}.
+    Each change is {"key", "item", "field", "old", "new", "tick", "note"}: tick is
+    the suggested default; a change with "blocked" set can't be applied.
+    """
+    by_variant = {v["variant_id"]: v for v in variants}
+    items = db.session.scalars(
+        select(Item).where(Item.shopify_variant_id.is_not(None)).order_by(Item.name)
+    ).all()
+    skus = {i.sku.lower(): i for i in db.session.scalars(select(Item).where(Item.sku.is_not(None)))}
+    linked_ids = {i.shopify_variant_id for i in items}
+    out = {"changes": [], "gone": [], "archived": [], "new": 0}
+    for item in items:
+        v = by_variant.get(item.shopify_variant_id)
+        if v is None:
+            out["gone"].append(item)
+            continue
+        if v["status"] == "ARCHIVED" and not item.archived:
+            out["archived"].append((item, v["title"]))
+
+        def change(field, old, new, tick=True, note=None, blocked=None):
+            out["changes"].append({"key": f"{item.id}:{field}", "item": item, "field": field, "old": old,
+                                   "new": new, "tick": tick and not blocked, "note": note, "blocked": blocked})
+
+        if v["title"] != item.name:
+            change("name", item.name, v["title"])
+        if v["sku"] and v["sku"] != item.sku:
+            other = skus.get(v["sku"].lower())
+            blocked = f"{other.name} already has this SKU" if other is not None and other is not item else None
+            change("sku", item.sku or "(none)", v["sku"], blocked=blocked)
+        old_brand = item.brand.name if item.brand else None
+        if v["vendor"] != "(no vendor)" and v["vendor"] != old_brand:
+            change("brand", old_brand or "(no brand)", v["vendor"])
+    # New variants from brands you stock (drop-ship brands' products are left out on purpose).
+    stocked = {b.name for b in db.session.scalars(select(Brand).where(Brand.stocked.is_(True)))}
+    out["new"] = sum(1 for v in variants if v["status"] != "ARCHIVED" and v["vendor"] in stocked
+                     and v["variant_id"] not in linked_ids
+                     and inventory.find_item(v["variant_id"], v["sku"]) is None)
+    return out
+
+
+@bp.post("/shopify/update-products")
+def shopify_update_preview():
+    try:
+        variants = ShopifyClient.from_config().variants()
+    except ShopifyError as e:
+        flash(str(e), "error")
+        return redirect(url_for("views.shopify"))
+    return render_template("shopify_update.html", **_product_updates(variants))
+
+
+@bp.post("/shopify/update-products/apply")
+def shopify_update_apply():
+    chosen = set(request.form.getlist("change"))
+    try:
+        variants = ShopifyClient.from_config().variants()
+    except ShopifyError as e:
+        flash(str(e), "error")
+        return redirect(url_for("views.shopify"))
+    updates = _product_updates(variants)
+    picked = [c for c in updates["changes"] if c["key"] in chosen and not c["blocked"]]
+    brands = {b.name: b for b in db.session.scalars(select(Brand))}
+    # Clear changing SKUs first so two items can trade SKUs without a clash.
+    for c in picked:
+        if c["field"] == "sku":
+            c["item"].sku = None
+    db.session.flush()
+    for c in picked:
+        item = c["item"]
+        if c["field"] == "name":
+            item.name = c["new"]
+        elif c["field"] == "sku":
+            item.sku = c["new"]
+        elif c["field"] == "brand":
+            if item.stocked is None:
+                item.stocked = item.stocked_effective  # keep it stocked / drop-ship as it is
+            if c["new"] not in brands:
+                brands[c["new"]] = Brand(name=c["new"], stocked=item.stocked)
+                db.session.add(brands[c["new"]])
+            item.brand = brands[c["new"]]
+    # Remember Shopify's current names.
+    by_variant = {v["variant_id"]: v for v in variants}
+    for item in db.session.scalars(select(Item).where(Item.shopify_variant_id.is_not(None))):
+        v = by_variant.get(item.shopify_variant_id)
+        if v is not None:
+            item.shopify_title = v["title"]
+            item.shopify_inventory_item_id = v["inventory_item_id"]
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        flash("Couldn't save: two items would end up with the same SKU. Nothing was changed.", "error")
+        return redirect(url_for("views.shopify"))
+    counts = {f: sum(1 for c in picked if c["field"] == f) for f in ("name", "sku", "brand")}
+    flash(f"Updated from Shopify: {counts['name']} name(s), {counts['sku']} SKU(s), {counts['brand']} brand(s). "
+          "Stock counts weren't changed.", "ok")
+    return redirect(url_for("views.items"))

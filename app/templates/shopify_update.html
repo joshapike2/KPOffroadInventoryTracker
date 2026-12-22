@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% block title %}Update products from Shopify{% endblock %}
+{% block content %}
+<p class="small"><a href="{{ url_for('views.shopify') }}">← Shopify</a></p>
+<h1>Update products from Shopify</h1>
+<p class="muted">Differences between Shopify and this app for products linked to Shopify. Tick what to copy into the app. Stock counts, parts lists and sub-variations aren't touched, and nothing changes in Shopify.</p>
+
+<form method="post" action="{{ url_for('views.shopify_update_apply') }}">
+<section class="panel">
+  {% if changes %}
+  <div class="row" style="margin-bottom:8px">
+    <button type="button" onclick="tickAll(true)">Tick all</button>
+    <button type="button" onclick="tickAll(false)">Untick all</button>
+  </div>
+  <div class="table-wrap"><table>
+    <tr><th style="width:1%">Update</th><th>Item</th><th>What</th><th>In this app now</th><th>In Shopify</th></tr>
+    {% for c in changes %}
+    <tr>
+      <td>{% if c.blocked %}<span class="pill neg" title="{{ c.blocked }}">can't</span>
+        {% else %}<input type="checkbox" class="chg" name="change" value="{{ c.key }}" {{ 'checked' if c.tick }} aria-label="Update {{ c.field }} of {{ c.item.name }}">{% endif %}</td>
+      <td><a href="{{ url_for('views.item_detail', item_id=c.item.id) }}">{{ c.item.name }}</a></td>
+      <td>{{ {'name': 'Name', 'sku': 'SKU', 'brand': 'Brand'}[c.field] }}</td>
+      <td class="small">{{ c.old }}{% if c.note %} <span class="pill low">{{ c.note }}</span>{% endif %}</td>
+      <td class="small"><b>{{ c.new }}</b>{% if c.blocked %}<div class="neg-t">{{ c.blocked }}</div>{% endif %}</td>
+    </tr>
+    {% endfor %}
+  </table></div>
+  <p class="small muted">Untick anything you want to keep as it is in this app, such as a name you shortened on purpose. A changed brand keeps the item stocked or drop-shipped as it is now.</p>
+  {% else %}
+  <p>Everything matches Shopify: names, SKUs and brands are up to date.</p>
+  {% endif %}
+</section>
+
+{% if archived or gone or new %}
+<section class="panel">
+  <h2>Also worth knowing</h2>
+  <ul class="small">
+    {% for item, title in archived %}<li><a href="{{ url_for('views.item_detail', item_id=item.id) }}">{{ item.name }}</a> is archived in Shopify. Archive it here too if you no longer sell it.</li>{% endfor %}
+    {% for item in gone %}<li><a href="{{ url_for('views.item_detail', item_id=item.id) }}">{{ item.name }}</a> is no longer in Shopify (the variant was deleted). Orders for it won't come in any more.</li>{% endfor %}
+    {% if new %}<li>{{ new }} product variant{{ 's' if new != 1 }} from brands you stock {{ 'aren\'t' if new != 1 else 'isn\'t' }} in this app yet. Use <b>Load products from Shopify</b> on the Shopify page to add them.</li>{% endif %}
+  </ul>
+</section>
+{% endif %}
+
+<div class="actions">
+  {% if changes %}<button class="primary">Update ticked items</button>{% endif %}
+  <a class="btn" href="{{ url_for('views.shopify') }}">{{ 'Cancel' if changes else 'Back' }}</a>
+</div>
+</form>
+<script>
+  function tickAll(on) { document.querySelectorAll('.chg').forEach(b => b.checked = on); }
+</script>
+{% endblock %}

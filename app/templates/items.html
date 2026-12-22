@@ -7,6 +7,7 @@
   <div class="actions">
     <a class="btn primary" href="{{ url_for('views.item_new', kind='product') }}">New product</a>
     <a class="btn" href="{{ url_for('views.item_new', kind='part') }}">New part</a>
+    <form method="post" action="{{ url_for('views.shopify_update_preview') }}" style="display:inline"><button>Update from Shopify</button></form>
   </div>
 </div>
 
