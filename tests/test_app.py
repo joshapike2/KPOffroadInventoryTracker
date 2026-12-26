@@ -1508,3 +1508,19 @@ def test_orders_listed_by_when_placed(app, client):
     assert shopify_page.index("#1331") < shopify_page.index("#1330") < shopify_page.index("#1225")
     csv = client.get("/orders.csv").data.decode()
     assert csv.index("#1225") < csv.index("#1330") < csv.index("#1331")
+
+
+def test_linking_carries_over_sold_but_uncounted(app, client):
+    from app.inventory import change_stock, link_stock
+
+    pck5, pck4, gx = make("PCK 5th Gen", 0), make("PCK 4th Gen", 0), make("PCK GX 470", 2)
+    change_stock(pck4, -1, "sale", reference="#1323")  # sold before anything was counted
+    db.session.commit()
+    link_stock([pck4, gx], pck5)  # keep pck5's count: the GX's +2 is dropped, the -1 is not
+    db.session.commit()
+    assert pck5.on_hand == -1 and pck4.on_hand == -1
+    change_stock(pck5, 4, "receive")
+    db.session.commit()
+    assert (pck5.on_hand, pck4.on_hand, gx.on_hand) == (3, 3, 3)
+    notes = [m.note for m in db.session.scalars(db.select(Movement).where(Movement.item_id == pck5.id))]
+    assert any(n and n.startswith("Carried over 1 sold") for n in notes)

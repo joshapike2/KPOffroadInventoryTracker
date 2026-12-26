@@ -70,7 +70,8 @@
       <select name="share_add_counts">
         <option value="0">Ignore them: keep the current count{% if item.id %} ({{ item.stock_root.on_hand }}){% endif %}</option>
         <option value="1">Add them to the shared count</option>
-      </select></div>
+      </select>
+      <div class="small muted">A count below zero (sold before it was counted) is always carried over.</div></div>
   </div>
   <p class="small muted">All of these items share one count. Selling, receiving or building any of them changes it for all of them. Adding an item that already shares stock with others brings its whole group along. Linked products also share one parts list, made-to-order setting and set of sub-variations. If their setups differ, you'll see what would be deleted before anything is saved.</p>
 

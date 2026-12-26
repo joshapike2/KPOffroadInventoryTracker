@@ -66,16 +66,21 @@ def link_stock(items, source, add_counts=False):
 
     add_counts=False keeps the source's count (the others' counts are dropped);
     add_counts=True adds each newly linked item's count to the source.
+    Either way, a joining count below zero is carried over: it's units already
+    sold (orders still to pick) that no count covers yet, so dropping it would
+    leave the shared count too high.
     The group also shares one parts list and one set of sub-variations.
     """
     source = source.stock_root
-    added = 0
+    added = carried = 0
     for item in items:
         if item.id == source.id or item.stock_source_id == source.id:
             continue
         followers = list(item.sharers)
         if item.stock_source_id is None and add_counts:
             added += item.on_hand
+        elif item.stock_source_id is None and item.on_hand < 0:
+            carried += item.on_hand
         if item.stock_source_id is None:
             _move_option_sets(item, source)
             _move_parts_list(item, source)
@@ -95,6 +100,9 @@ def link_stock(items, source, add_counts=False):
     db.session.expire(source, ["sharers"])
     if added:
         change_stock(source, added, "adjust", note="Combined counts of linked items")
+    elif carried:
+        change_stock(source, carried, "adjust",
+                     note=f"Carried over {-carried} sold by linked items before linking (not yet counted)")
     else:
         _mirror(source, source.on_hand)
 
