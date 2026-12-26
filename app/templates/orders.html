@@ -10,6 +10,11 @@
 </div>
 
 <form class="panel row" method="get">
+  <div><label>Show</label>
+    <select name="show">
+      <option value="all" {{ 'selected' if show == 'all' }}>All orders</option>
+      <option value="open" {{ 'selected' if show == 'open' }}>Open orders only</option>
+    </select></div>
   <div><label>Period</label>
     <select name="days">
       {% for d, label in [(7, 'Last 7 days'), (30, 'Last 30 days'), (90, 'Last 90 days'), (365, 'Last year')] %}
@@ -21,20 +26,8 @@
 </form>
 
 <section class="panel">
-  <h2>Options chosen</h2>
-  <p class="small muted">Totals of the options customers picked (Infinite Options and other line-item properties) on orders that weren't cancelled.</p>
-  <div class="table-wrap"><table>
-    <tr><th>Product</th><th>Option</th><th>Choice</th><th class="num">Units</th><th class="num">Orders</th></tr>
-    {% for product, name, value, units, n in totals %}
-    <tr><td>{{ product }}</td><td class="small">{{ name }}</td><td>{{ value }}</td><td class="num">{{ units }}</td><td class="num">{{ n }}</td></tr>
-    {% else %}
-    <tr><td colspan="5" class="muted">No orders with options in this period.</td></tr>
-    {% endfor %}
-  </table></div>
-</section>
-
-<section class="panel">
-  <h2>Orders</h2>
+  <h2>{{ 'Open orders' if show == 'open' else 'Orders' }}{% if show == 'open' %} <span class="small muted">({{ orders|length }})</span>{% endif %}</h2>
+  {% if show == 'open' %}<p class="small muted">Orders not yet fulfilled in Shopify, of any age (the period doesn't apply). Pickups marked Ready for pickup are included and labelled.</p>{% endif %}
   <div class="table-wrap"><table>
     <tr><th>Order</th><th>Items and options</th><th>Status</th><th>Received</th></tr>
     {% for o in orders %}
@@ -53,11 +46,25 @@
         {% else %}<span class="small muted">Line details not recorded (order received before this feature).</span>
         {% endfor %}
       </td>
-      <td><span class="pill {{ 'on' if o.status == 'applied' }}">{{ o.status }}</span></td>
+      <td><span class="pill {{ 'on' if o.status == 'applied' }}">{{ o.status }}</span>
+        {% set state = open_info.get(o.shopify_order_id) %}{% if state %}<br><span class="pill {{ 'low' if state == 'open' else 'on' }}">{{ state }}</span>{% endif %}</td>
       <td class="small muted">{{ o.processed_at|when }}</td>
     </tr>
     {% else %}
-    <tr><td colspan="4" class="muted">No orders in this period.</td></tr>
+    <tr><td colspan="4" class="muted">{{ 'No open orders.' if show == 'open' else 'No orders in this period.' }}</td></tr>
+    {% endfor %}
+  </table></div>
+</section>
+
+<section class="panel">
+  <h2>Options chosen</h2>
+  <p class="small muted">Totals of the options customers picked (Infinite Options and other line-item properties) on orders in the period above that weren't cancelled.</p>
+  <div class="table-wrap"><table>
+    <tr><th>Product</th><th>Option</th><th>Choice</th><th class="num">Units</th><th class="num">Orders</th></tr>
+    {% for product, name, value, units, n in totals %}
+    <tr><td>{{ product }}</td><td class="small">{{ name }}</td><td>{{ value }}</td><td class="num">{{ units }}</td><td class="num">{{ n }}</td></tr>
+    {% else %}
+    <tr><td colspan="5" class="muted">No orders with options in this period.</td></tr>
     {% endfor %}
   </table></div>
 </section>

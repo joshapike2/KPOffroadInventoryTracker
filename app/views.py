@@ -614,12 +614,27 @@ def _lines_since(days, item_id=None):
 def orders():
     days = _int(request.args.get("days"), 30) or 30
     q = request.args.get("q", "").strip().lower()
-    recent = db.session.scalars(
-        select(ProcessedOrder)
-        .where(ProcessedOrder.processed_at >= _since(days))
-        .order_by(*_newest_first())
-        .limit(300)
-    ).all()
+    show = "open" if request.args.get("show") == "open" else "all"
+    open_info = {}  # shopify order id -> "open" / "ready for pickup"
+    if show == "open":
+        # Open = not yet fulfilled in Shopify (any age, so the period doesn't apply).
+        try:
+            for o in ShopifyClient.from_config().unfulfilled_orders():
+                open_info[str(o["id"])] = "open" if o["line_items"] else "ready for pickup"
+        except ShopifyError as e:
+            flash(f"Couldn't load open orders from Shopify: {e}", "error")
+        recent = db.session.scalars(
+            select(ProcessedOrder)
+            .where(ProcessedOrder.shopify_order_id.in_(list(open_info) or [""]))
+            .order_by(*_newest_first())
+        ).all()
+    else:
+        recent = db.session.scalars(
+            select(ProcessedOrder)
+            .where(ProcessedOrder.processed_at >= _since(days))
+            .order_by(*_newest_first())
+            .limit(300)
+        ).all()
     if q:
         recent = [
             o for o in recent
@@ -627,7 +642,8 @@ def orders():
             or any(q in (l.title or "").lower() or any(q in v.lower() for _, v in l.properties) for l in o.lines)
         ]
     totals = _option_totals(_lines_since(days))
-    return render_template("orders.html", orders=recent, totals=totals, days=days, q=q)
+    return render_template("orders.html", orders=recent, totals=totals, days=days, q=q,
+                           show=show, open_info=open_info)
 
 
 @bp.post("/orders/lines/<int:line_id>/recheck")

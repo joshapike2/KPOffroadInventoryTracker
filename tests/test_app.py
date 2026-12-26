@@ -1560,3 +1560,25 @@ def test_recheck_order_line_after_sub_variation_added(app, client):
     cancel_order(order)
     db.session.expire_all()
     assert (rear.on_hand, clip.on_hand) == (2, 77)
+
+
+def test_orders_page_open_filter(app, client, monkeypatch):
+    from app import views
+
+    make("Shirt", 10, shopify_variant_id="970")
+    for oid, name in [(7001, "#1401"), (7002, "#1402"), (7003, "#1403")]:
+        apply_order({"id": oid, "name": name, "line_items": [{"variant_id": 970, "quantity": 1}]})
+
+    class Fake:
+        def unfulfilled_orders(self):
+            return [{"id": "7001", "name": "#1401", "line_items": [{"quantity": 1}], "ready_for_pickup": []},
+                    {"id": "7003", "name": "#1403", "line_items": [], "ready_for_pickup": [{"quantity": 1}]}]
+
+    monkeypatch.setattr(views.ShopifyClient, "from_config", classmethod(lambda cls: Fake()))
+    page = client.get("/orders").data.decode()
+    assert "#1401" in page and "#1402" in page and "#1403" in page
+    assert page.index("<h2>Orders") < page.index("<h2>Options chosen")  # orders first
+    page = client.get("/orders?show=open").data.decode()
+    assert "#1401" in page and "#1403" in page and "#1402" not in page  # #1402 was fulfilled
+    assert "ready for pickup</span>" in page and "Open orders" in page
+    assert '<option value="open" selected>' in page
