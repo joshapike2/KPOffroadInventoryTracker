@@ -46,7 +46,8 @@
           {{ l.quantity }} × {% if l.item %}<a href="{{ url_for('views.item_detail', item_id=l.item_id) }}">{{ l.title }}</a>{% else %}{{ l.title }}{% endif %}
           {% if l.item and l.item.tracked %}<span class="pill on">tracked</span>{% endif %}
           {% if l.option_match %}<span class="pill">used {{ l.option_match }}</span>
-          {% elif l.option_match == '' %}<span class="pill neg" title="No sub-variation matched the options on this line, so no parts were used. Check the option names and choices on the product.">no sub-variation matched</span>{% endif %}
+          {% elif l.option_match == '' %}<span class="pill neg" title="No sub-variation matched the options on this line when the order came in, so no parts were used. Check the option names and choices on the product.">no sub-variation matched</span>
+            {% if l.item and o.status == 'applied' %}<form class="inline" method="post" action="{{ url_for('views.order_line_recheck', line_id=l.id) }}"><input type="hidden" name="next" value="{{ request.full_path.rstrip('?') }}"><button class="small" title="Try again with the product's current sub-variations, and take the parts if it matches now">Re-check</button></form>{% endif %}{% endif %}
           {% if l.properties %}<div class="small muted">{% for n, v in l.properties %}{{ n }}: <span style="color:var(--ink)">{{ v }}</span>{{ ' · ' if not loop.last }}{% endfor %}</div>{% endif %}
         </div>
         {% else %}<span class="small muted">Line details not recorded (order received before this feature).</span>

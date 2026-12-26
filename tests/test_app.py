@@ -1524,3 +1524,39 @@ def test_linking_carries_over_sold_but_uncounted(app, client):
     assert (pck5.on_hand, pck4.on_hand, gx.on_hand) == (3, 3, 3)
     notes = [m.note for m in db.session.scalars(db.select(Movement).where(Movement.item_id == pck5.id))]
     assert any(n and n.startswith("Carried over 1 sold") for n in notes)
+
+
+def test_recheck_order_line_after_sub_variation_added(app, client):
+    from app.inventory import cancel_order
+    from app.models import OrderLine
+
+    rear, clip, front = make("Rear Line", 2, kind="part"), make("Clip", 77, kind="part"), make("Front Line", 5, kind="part")
+    lines = make("Brake Lines", 0, shopify_variant_id="960")
+    sub_variation(lines, "Vehicle Front", "GX 470", (front, 2))
+    order = {"id": 1339, "name": "#1339", "line_items": [{"variant_id": 960, "quantity": 1, "properties": [
+        {"name": "Position", "value": "Rear"}, {"name": "Vehicle Rear", "value": "GX 470"}]}]}
+    apply_order(order)
+    line = db.session.query(OrderLine).one()
+    assert line.option_match == ""
+    page = client.get("/orders").data.decode()
+    assert "no sub-variation matched" in page and f"/orders/lines/{line.id}/recheck" in page
+
+    # Still no match: nothing taken.
+    r = client.post(f"/orders/lines/{line.id}/recheck", follow_redirects=True).data.decode()
+    assert "still no sub-variation matches" in r and rear.on_hand == 2
+
+    # Add the rear sub-variation, re-check: parts are taken once.
+    sub_variation(lines, "Vehicle Rear", "4th Gen 4Runner | GX 470", (rear, 2), (clip, 4))
+    r = client.post(f"/orders/lines/{line.id}/recheck", data={"next": "/orders?days=30"})
+    assert r.headers["Location"].endswith("/orders?days=30")
+    db.session.expire_all()
+    assert (rear.on_hand, clip.on_hand, front.on_hand) == (0, 73, 5)
+    assert line.option_match.startswith("Vehicle Rear:")
+    assert "doesn&#39;t need re-checking" in client.post(f"/orders/lines/{line.id}/recheck",
+                                                        follow_redirects=True).data.decode()
+    db.session.expire_all()
+    assert rear.on_hand == 0
+    # Cancelling the order later puts those parts back.
+    cancel_order(order)
+    db.session.expire_all()
+    assert (rear.on_hand, clip.on_hand) == (2, 77)

@@ -630,6 +630,33 @@ def orders():
     return render_template("orders.html", orders=recent, totals=totals, days=days, q=q)
 
 
+@bp.post("/orders/lines/<int:line_id>/recheck")
+def order_line_recheck(line_id):
+    """Retry a line that matched no sub-variation when it came in (e.g. the
+    sub-variation was set up afterwards) and take its parts if it matches now."""
+    line = db.get_or_404(OrderLine, line_id)
+    back = request.form.get("next") or url_for("views.orders")
+    back = back if back.startswith("/") and not back.startswith("//") else url_for("views.orders")
+    order = line.order
+    if line.option_match != "" or line.item is None or order.status != "applied":
+        flash("That line doesn't need re-checking.", "error")
+        return redirect(back)
+    uses, match = inventory.sale_uses(line.item, line.quantity, line.properties)
+    if not match:
+        flash(f"{order.order_name}: still no sub-variation matches {line.item.name}. "
+              "Check the option names and choices on the product.", "error")
+        return redirect(back)
+    for taken, count, why in uses:
+        inventory.change_stock(taken, -count, "sale", order_id=order.shopify_order_id, reference=order.order_name,
+                               note=f"{line.quantity} x {line.item.name} ({why}) · taken when re-checked")
+    line.option_match = match[:500]
+    order.lines_applied = (order.lines_applied or 0) + 1
+    db.session.commit()
+    flash(f"{order.order_name}: now uses {match}. Took " +
+          ", ".join(f"{n} × {t.name}" for t, n, _ in uses) + " off the counts.", "ok")
+    return redirect(back)
+
+
 @bp.get("/orders.csv")
 def orders_csv():
     import csv
