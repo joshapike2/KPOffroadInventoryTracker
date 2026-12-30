@@ -41,8 +41,8 @@
 
   <section class="panel">
     <h2>2. Turn on automatic updates</h2>
-    <p class="small muted">Registers webhooks so Shopify tells this app about every new and cancelled order, and every shipment (to take the box its shipping label used). This changes nothing in your store, and pressing it again is safe. Requires <code>APP_URL</code> to be this app's public address.</p>
-    <p class="small">Order created → <code>{{ webhook_base }}/orders-create</code><br>Order cancelled → <code>{{ webhook_base }}/orders-cancelled</code><br>Shipment created or updated → <code>{{ webhook_base }}/fulfillments</code></p>
+    <p class="small muted">Registers webhooks so Shopify tells this app about every new and cancelled order, and every order update (to take the box a new shipping label used). This changes nothing in your store, and pressing it again is safe. Requires <code>APP_URL</code> to be this app's public address.</p>
+    <p class="small">Order created → <code>{{ webhook_base }}/orders-create</code><br>Order cancelled → <code>{{ webhook_base }}/orders-cancelled</code><br>Order updated (shipments) → <code>{{ webhook_base }}/orders-updated</code></p>
     <form method="post" action="{{ url_for('views.shopify_register_webhooks') }}"><button class="primary">Register webhooks</button></form>
   </section>
 

@@ -1140,15 +1140,27 @@ def shopify_register_webhooks():
     if not base.startswith("https://"):
         flash("Set APP_URL to this app's public https:// address first.", "error")
         return redirect(url_for("views.shopify"))
+    topics = [
+        ("ORDERS_CREATE", "orders-create", "new orders"),
+        ("ORDERS_CANCELLED", "orders-cancelled", "cancelled orders"),
+        ("ORDERS_UPDATED", "orders-updated", "shipments (boxes from shipping labels)"),
+    ]
     try:
         client = ShopifyClient.from_config()
-        client.register_webhook("ORDERS_CREATE", f"{base}/webhooks/shopify/orders-create")
-        client.register_webhook("ORDERS_CANCELLED", f"{base}/webhooks/shopify/orders-cancelled")
-        client.register_webhook("FULFILLMENTS_CREATE", f"{base}/webhooks/shopify/fulfillments")
-        client.register_webhook("FULFILLMENTS_UPDATE", f"{base}/webhooks/shopify/fulfillments")
-        flash("Webhooks registered. New orders and shipments will update stock automatically.", "ok")
     except ShopifyError as e:
         flash(str(e), "error")
+        return redirect(url_for("views.shopify"))
+    done, failed = [], []
+    for topic, path, what in topics:  # one failing doesn't stop the others
+        try:
+            client.register_webhook(topic, f"{base}/webhooks/shopify/{path}")
+            done.append(what)
+        except ShopifyError as e:
+            failed.append(f"{what}: {e}")
+    if done:
+        flash("Webhooks registered for " + ", ".join(done) + ".", "ok")
+    for f in failed:
+        flash(f"Couldn't register the webhook for {f}", "error")
     return redirect(url_for("views.shopify"))
 
 

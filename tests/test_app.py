@@ -1224,7 +1224,7 @@ def test_shopify_client_is_read_only(app, client, monkeypatch, shopify_calls):
     # Signing up for order notifications still works.
     app.config["APP_URL"] = "https://inventory.example.com"
     client.post("/shopify/webhooks")
-    assert len(sent) == 4 and all("webhookSubscriptionCreate" in q for q in sent)
+    assert len(sent) == 3 and all("webhookSubscriptionCreate" in q for q in sent)
     assert b"read-only" in client.get("/shopify").data
 
 
@@ -1727,7 +1727,7 @@ def test_shipping_labels_take_matching_box(app):
     assert not assign_package(pkg, medium) and medium.on_hand == 8  # only once
 
 
-def test_fulfillment_webhook_takes_box(app, client, monkeypatch):
+def test_order_updated_webhook_takes_box(app, client, monkeypatch):
     from app import webhooks
     from app.models import Setting
 
@@ -1735,18 +1735,28 @@ def test_fulfillment_webhook_takes_box(app, client, monkeypatch):
     Setting.put("packages_started_at", "2027-01-01T00:00:00Z")
     db.session.commit()
     asked = []
+    labels = {"active": ["T1"]}
 
     class Fake:
         def order_shipping_labels(self, order_id):
             asked.append(order_id)
-            return _shipped(order_id, "#1400", ("T1", "8.75 × 5.5 × 1.75 in • 4 lb"))
+            return _shipped(order_id, "#1400", ("T1", "8.75 × 5.5 × 1.75 in • 4 lb"), active=labels["active"])
 
     monkeypatch.setattr(webhooks.ShopifyClient, "from_config", classmethod(lambda cls: Fake()))
-    payload = {"id": 55, "order_id": 1400, "status": "success"}
-    assert signed_post(client, "/webhooks/shopify/fulfillments", payload).status_code == 200
-    assert signed_post(client, "/webhooks/shopify/fulfillments", payload).status_code == 200  # update: no 2nd box
-    assert asked == [1400, 1400] and box.on_hand == 9
-    assert client.post("/webhooks/shopify/fulfillments", json=payload).status_code == 401  # unsigned
+    url = "/webhooks/shopify/orders-updated"
+    unshipped = {"id": 1400, "name": "#1400", "fulfillments": []}
+    shipped = {"id": 1400, "name": "#1400",
+               "fulfillments": [{"status": "success", "tracking_number": "T1", "tracking_numbers": ["T1"]}]}
+    assert signed_post(client, url, unshipped).json["result"] == "nothing to check"  # no shipment: Shopify not asked
+    assert signed_post(client, url, shipped).status_code == 200
+    assert box.on_hand == 9 and asked == [1400]
+    assert signed_post(client, url, shipped).json["result"] == "nothing to check"  # already handled
+    # Label voided: the shipment is cancelled, the box goes back.
+    labels["active"] = []
+    voided = {"id": 1400, "fulfillments": [{"status": "cancelled", "tracking_number": "T1"}]}
+    signed_post(client, url, voided)
+    assert box.on_hand == 10 and asked == [1400, 1400]
+    assert client.post(url, json=shipped).status_code == 401  # unsigned
 
 
 def test_sync_orders_reads_labels_and_orders_page_shows_packages(app, client, monkeypatch):
@@ -1797,8 +1807,14 @@ def test_register_webhooks_includes_shipments(app, client, monkeypatch):
     class Fake:
         def register_webhook(self, topic, url):
             topics.append((topic, url.rsplit("/", 1)[-1]))
+            if topic == "ORDERS_CANCELLED":
+                raise views.ShopifyError("You cannot create a webhook subscription with the specified topic")
 
     app.config["APP_URL"] = "https://inv.example.com"
     monkeypatch.setattr(views.ShopifyClient, "from_config", classmethod(lambda cls: Fake()))
-    client.post("/shopify/webhooks")
-    assert ("FULFILLMENTS_CREATE", "fulfillments") in topics and ("FULFILLMENTS_UPDATE", "fulfillments") in topics
+    page = client.post("/shopify/webhooks", follow_redirects=True).data.decode()
+    # One failing doesn't stop the rest, and each result is reported.
+    assert [t for t, _ in topics] == ["ORDERS_CREATE", "ORDERS_CANCELLED", "ORDERS_UPDATED"]
+    assert ("ORDERS_UPDATED", "orders-updated") in topics
+    assert "Webhooks registered for new orders, shipments" in page
+    assert "Couldn&#39;t register the webhook for cancelled orders: You cannot create" in page

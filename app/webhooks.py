@@ -42,21 +42,22 @@ def orders_cancelled():
     return {"result": result}
 
 
-@bp.post("/fulfillments")
-def fulfillments():
-    """A shipment was created or updated: read the order's shipping labels and
-    take the box each one used. Updates (label printed, in transit…) act as
+@bp.post("/orders-updated")
+def orders_updated():
+    """An order changed. If its shipments show a tracking number this app hasn't
+    handled (a new label) or one that's gone (a voided label), read the order's
+    shipping labels and take or put back the boxes. Later updates act as
     retries in case the label wasn't on the order's timeline yet."""
-    fulfillment = _verified_payload()
-    order_id = fulfillment.get("order_id")
-    if not order_id:
-        return {"result": "no order"}
+    order = _verified_payload()
+    order_id = order.get("id")
+    if not order_id or not packages.needs_check(order):
+        return {"result": "nothing to check"}
     try:
         counts = packages.sync_order(ShopifyClient.from_config(), order_id)
     except ShopifyError as e:
         # Answer OK anyway: Sync orders catches up, and repeated failures would
         # make Shopify drop the webhook.
-        log.warning("fulfillment for order %s: couldn't read labels: %s", order_id, e)
+        log.warning("orders/updated %s: couldn't read labels: %s", order_id, e)
         return {"result": "couldn't read labels"}
-    log.info("fulfillment for order %s: %s", order_id, counts)
+    log.info("orders/updated %s: %s", order_id, counts)
     return {"result": counts}

@@ -3,7 +3,7 @@
 from datetime import datetime, timedelta, timezone
 
 from . import inventory
-from .models import Setting, db
+from .models import Setting, ShippedPackage, db
 
 _FMT = "%Y-%m-%dT%H:%M:%SZ"
 
@@ -36,6 +36,32 @@ def sync_recent(client):
     Setting.put("last_package_sync", now)
     db.session.commit()
     return counts
+
+
+def _active_tracking(order):
+    """Tracking numbers on an order webhook's shipments that aren't cancelled."""
+    active = set()
+    for f in order.get("fulfillments") or []:
+        if (f.get("status") or "").lower() in ("cancelled", "error", "failure"):
+            continue
+        numbers = list(f.get("tracking_numbers") or []) + [f.get("tracking_number")]
+        active.update(n.strip() for n in numbers if n and n.strip())
+    return active
+
+
+def needs_check(order):
+    """Whether an order update might mean a new or voided shipping label, so
+    the order's labels are worth reading. Saves asking Shopify on every update."""
+    active = _active_tracking(order)
+    known = {
+        p.tracking_number: p.status
+        for p in db.session.scalars(
+            db.select(ShippedPackage).where(ShippedPackage.shopify_order_id == str(order.get("id")))
+        )
+    }
+    if any(t not in known for t in active):
+        return True  # a shipment we haven't handled
+    return any(status in ("taken", "unmatched") and t not in active for t, status in known.items())
 
 
 def sync_order(client, order_id):
