@@ -1582,3 +1582,30 @@ def test_orders_page_open_filter(app, client, monkeypatch):
     assert "#1401" in page and "#1403" in page and "#1402" not in page  # #1402 was fulfilled
     assert "ready for pickup</span>" in page and "Open orders" in page
     assert '<option value="open" selected>' in page
+
+
+def test_dashboard_tiles(app, client):
+    ours = Brand(name="KPOffroad", stocked=True)
+    drop = Brand(name="Drop Co", stocked=False)
+    db.session.add_all([ours, drop])
+    shirt = make("KP Shirt", 7, brand=ours, location="A3")
+    bolt = make("Hex Bolt", 2, kind="part", reorder_point=5)
+    nut = make("Nut", -1, kind="part")
+    kit = make("Service Kit", 0, made_to_order=True)
+    kit.components = [BomLine(component=bolt, quantity=1)]
+    make("Bedcage", 3, brand=drop)  # drop-shipped: not shown
+    old = make("Old Part", 4, kind="part", archived=True)  # archived: not shown
+    db.session.commit()
+
+    page = client.get("/").data.decode()
+    products = page.split('data-kind="product"')[1].split('data-kind="part"')[0]
+    parts = page.split('data-kind="part"')[1]
+    assert f'href="/items/{shirt.id}"' in products and f'href="/items/{kit.id}"' in products
+    assert f'href="/items/{bolt.id}"' in parts and f'href="/items/{nut.id}"' in parts
+    assert "Bedcage" not in page.split('id="tile-filter"')[1].split("Needs reordering")[0]
+    assert f'/items/{old.id}"' not in page
+    assert 'data-search="kp shirt kpoffroad a3"' in page and "Bin A3" in page
+    assert f'data-brand="{ours.id}" data-status="ok"' in page
+    assert 'class="tile low"' in parts and 'class="tile out"' in parts  # bolt low, nut below zero
+    assert "2<small> can make" in products  # service kit from 2 bolts
+    assert '<option value="KPOffroad">' not in page and f'<option value="{ours.id}">KPOffroad</option>' in page

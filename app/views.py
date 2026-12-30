@@ -14,6 +14,7 @@ from flask import (
 )
 from sqlalchemy import BigInteger, cast, func, or_, select
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import selectinload
 
 from . import inventory
 from .models import (
@@ -99,8 +100,22 @@ def healthz():
 # ---- dashboard --------------------------------------------------------------
 
 
+def _with_stock_details(stmt):
+    """Load what stock figures need (brand, parts lists, sub-variations, linked
+    items) in a few batched queries instead of one or more per item."""
+    return stmt.options(
+        selectinload(Item.brand),
+        selectinload(Item.stock_source),
+        selectinload(Item.sharers),
+        selectinload(Item.components).selectinload(BomLine.component),
+        selectinload(Item.option_sets).selectinload(OptionSet.parts).selectinload(OptionSetPart.component),
+        selectinload(Item.option_sets).selectinload(OptionSet.swaps).selectinload(OptionSetSwap.replace_component),
+        selectinload(Item.option_sets).selectinload(OptionSet.swaps).selectinload(OptionSetSwap.with_component),
+    )
+
+
 def _tracked_items_query():
-    return select(Item).outerjoin(Brand).where(Item.tracked_clause())
+    return _with_stock_details(select(Item).outerjoin(Brand).where(Item.tracked_clause()))
 
 
 @bp.get("/")
@@ -126,8 +141,23 @@ def dashboard():
     orders = db.session.scalars(
         select(ProcessedOrder).order_by(*_newest_first()).limit(8)
     ).all()
+    tiles = {"product": [], "part": []}
+    for i in sorted(items, key=lambda i: i.name.lower()):
+        if i.archived or i.kind not in tiles:
+            continue
+        from_parts = i.has_sub_variations or i.parts_based
+        n = i.available
+        status = "out" if n < 0 or (from_parts and n == 0) else ("low" if i.low or i.stock_root.low else "ok")
+        tiles[i.kind].append({
+            "item": i, "n": n, "from_parts": from_parts, "status": status,
+            "brand_id": i.brand_id or "none", "shared": i.stock_source_id is not None or bool(i.sharers),
+            "search": " ".join(filter(None, [i.name, i.sku, i.brand.name if i.brand else "", i.location])).lower(),
+        })
+    tile_brands = sorted({i.brand for i in items if i.brand}, key=lambda b: b.name.lower())
     return render_template(
         "dashboard.html",
+        tiles=tiles,
+        tile_brands=tile_brands,
         products=sum(1 for i in items if i.kind == "product"),
         parts=sum(1 for i in items if i.kind == "part"),
         low=low,
@@ -166,7 +196,7 @@ def items():
     if q:
         like = f"%{q.lower()}%"
         stmt = stmt.where(or_(func.lower(Item.name).like(like), func.lower(Item.sku).like(like)))
-    rows = db.session.scalars(stmt).all()
+    rows = db.session.scalars(_with_stock_details(stmt)).all()
     if show == "low":
         rows = [i for i in rows if i.low or i.on_hand < 0]
     brands = db.session.scalars(select(Brand).order_by(Brand.name)).all()

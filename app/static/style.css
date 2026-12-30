@@ -34,6 +34,18 @@ h2 { font-size: 1.1rem; margin: 0 0 10px; }
 .stat { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
 .stat b { display: block; font-size: 1.6rem; }
 .stat span { color: var(--muted); font-size: .85rem; }
+.tiles { display: grid; gap: 10px; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); }
+.tile { display: flex; flex-direction: column; gap: 4px; justify-content: space-between; min-height: 96px; background: var(--panel); border: 1px solid var(--line); border-left: 4px solid var(--line); border-radius: 10px; padding: 10px 12px; color: var(--ink); }
+.tile:hover { border-color: var(--accent); text-decoration: none; }
+.tile[hidden] { display: none; }
+.tile .name { font-weight: 600; font-size: .9rem; line-height: 1.25; }
+.tile .meta { font-size: .76rem; color: var(--muted); }
+.tile .n { font-size: 1.5rem; font-weight: 700; line-height: 1.1; }
+.tile .n small { font-size: .72rem; font-weight: 400; color: var(--muted); }
+.tile.low { border-left-color: var(--warn); }
+.tile.low .n { color: var(--warn); }
+.tile.out { border-left-color: var(--bad); }
+.tile.out .n { color: var(--bad); }
 .table-wrap { overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; }
 th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
