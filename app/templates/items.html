@@ -7,6 +7,7 @@
   <div class="actions">
     <a class="btn primary" href="{{ url_for('views.item_new', kind='product') }}">New product</a>
     <a class="btn" href="{{ url_for('views.item_new', kind='part') }}">New part</a>
+    <a class="btn" href="{{ url_for('views.item_new', kind='supply') }}">New shipping supply</a>
     <form method="post" action="{{ url_for('views.shopify_update_preview') }}" style="display:inline"><button>Update from Shopify</button></form>
   </div>
 </div>
@@ -18,6 +19,7 @@
       <option value="">All</option>
       <option value="product" {{ 'selected' if kind == 'product' }}>Products</option>
       <option value="part" {{ 'selected' if kind == 'part' }}>Parts</option>
+      <option value="supply" {{ 'selected' if kind == 'supply' }}>Shipping supplies</option>
     </select></div>
   <div><label>Brand</label>
     <select name="brand">
@@ -61,7 +63,7 @@
         {% if i.stock_source or i.sharers %}<span class="pill on" title="Shares stock with {{ i.stock_group|rejectattr('id', 'equalto', i.id)|map(attribute='name')|join(', ') }}">shared stock ({{ i.stock_group|length }} items)</span>{% endif %}</td>
       <td class="small">{{ i.sku or '' }}</td>
       <td class="small">{{ i.brand.name if i.brand else '' }}</td>
-      <td class="small muted">{{ i.kind }}</td>
+      <td class="small muted">{{ i.kind_label }}{% if i.is_supply %}<br>{{ i.dimensions_text or 'no size set' }}{% endif %}</td>
       <td class="num">{{ count(i) }}</td>
       <td class="num muted">{{ i.reorder_point or '' }}</td>
       <td>{% if i.shopify_variant_id %}<span class="pill on">linked</span>{% endif %}</td>

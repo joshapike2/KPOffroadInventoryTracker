@@ -1,13 +1,14 @@
 {% extends "base.html" %}
-{% block title %}{{ 'Edit ' ~ item.name if item.id else 'New ' ~ item.kind }}{% endblock %}
+{% block title %}{{ 'Edit ' ~ item.name if item.id else 'New ' ~ item.kind_label|lower }}{% endblock %}
 {% block content %}
-<h1>{{ 'Edit ' ~ item.name if item.id else 'New ' ~ item.kind }}</h1>
+<h1>{{ 'Edit ' ~ item.name if item.id else 'New ' ~ item.kind_label|lower }}</h1>
 <form method="post" class="panel">
   <div class="fields">
     <div><label>Type</label>
       <select name="kind">
         <option value="product" {{ 'selected' if item.kind == 'product' }}>Product (sold)</option>
         <option value="part" {{ 'selected' if item.kind == 'part' }}>Part / material</option>
+        <option value="supply" {{ 'selected' if item.kind == 'supply' }}>Shipping supply (box, envelope, paper…)</option>
       </select></div>
     <div style="grid-column: span 2"><label>Name</label><input name="name" value="{{ item.name or '' }}" required></div>
     <div><label>SKU</label><input name="sku" value="{{ item.sku or '' }}"></div>
@@ -31,6 +32,14 @@
     <div><label>Supplier</label><input name="supplier" value="{{ item.supplier or '' }}"></div>
     <div><label>Shopify variant ID</label><input name="shopify_variant_id" value="{{ item.shopify_variant_id or '' }}" placeholder="Set by the Shopify import"></div>
   </div>
+  <div id="dims" style="margin-top:12px">
+    <div class="fields">
+      <div><label>Length (in)</label><input name="box_length" inputmode="decimal" value="{{ '%g'|format(item.box_length) if item.box_length else '' }}"></div>
+      <div><label>Width (in)</label><input name="box_width" inputmode="decimal" value="{{ '%g'|format(item.box_width) if item.box_width else '' }}"></div>
+      <div><label>Height (in)</label><input name="box_height" inputmode="decimal" value="{{ '%g'|format(item.box_height) if item.box_height else '' }}"></div>
+    </div>
+    <p class="small muted">Use the same outside size you pick when buying the Shopify shipping label (the sides can be in any order). When an order ships with a label of this size, one comes off this count. Leave blank for supplies without a size, like packing paper or tape, and adjust those by hand.</p>
+  </div>
   <div class="fields" style="margin-top:12px">
     <div style="grid-column: 1 / -1"><label>Shares stock with</label>
       <div class="row" id="link-filters" style="margin-bottom:6px">
@@ -39,6 +48,7 @@
           <option value="">All types</option>
           <option value="product">Products</option>
           <option value="part">Parts</option>
+          <option value="supply">Shipping supplies</option>
         </select>
         <select id="lf-brand" aria-label="Filter by brand">
           <option value="">All brands</option>
@@ -75,7 +85,7 @@
   </div>
   <p class="small muted">All of these items share one count. Selling, receiving or building any of them changes it for all of them. Adding an item that already shares stock with others brings its whole group along. Linked products also share one parts list, made-to-order setting and set of sub-variations. If their setups differ, you'll see what would be deleted before anything is saved.</p>
 
-  <p><label style="display:inline-flex; gap:8px; align-items:center; color:inherit">
+  <p id="mto"><label style="display:inline-flex; gap:8px; align-items:center; color:inherit">
     <input type="checkbox" name="made_to_order" value="1" {{ 'checked' if item.is_made_to_order }}>
     Made to order: stock comes from parts
   </label><br><span class="small muted">Available = how many you can make from the parts list with parts on hand. Selling it uses up the parts, and products that share parts update together.</span></p>
@@ -116,7 +126,7 @@
   </section>
   <div class="actions">
     <button class="primary">Save</button>
-    {% if not item.id %}<button name="another" value="1">Save and add another {{ item.kind }}</button>{% endif %}
+    {% if not item.id %}<button name="another" value="1">Save and add another {{ item.kind_label|lower }}</button>{% endif %}
     <a class="btn" href="{{ url_for('views.item_detail', item_id=item.id) if item.id else url_for('views.items') }}">Cancel</a>
   </div>
 </form>
@@ -189,10 +199,14 @@
     (empty || shareSelects()[0]).focus();
   });
   filterShares();
-  // The parts list only applies to products.
+  // The parts list and made to order only apply to products; sizes to shipping supplies.
   const kindSel = document.querySelector('select[name=kind]');
   const bom = document.getElementById('bom');
-  function syncKind() { bom.style.display = kindSel.value === 'product' ? '' : 'none'; }
+  function syncKind() {
+    bom.style.display = kindSel.value === 'product' ? '' : 'none';
+    document.getElementById('mto').style.display = kindSel.value === 'product' ? '' : 'none';
+    document.getElementById('dims').style.display = kindSel.value === 'supply' ? '' : 'none';
+  }
   kindSel.addEventListener('change', syncKind);
   syncKind();
 </script>

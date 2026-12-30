@@ -16,7 +16,7 @@ from sqlalchemy import BigInteger, cast, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
 
-from . import inventory
+from . import inventory, packages
 from .models import (
     BomLine,
     Brand,
@@ -31,6 +31,7 @@ from .models import (
     split_choices,
     ProcessedOrder,
     Setting,
+    ShippedPackage,
     db,
 )
 from .shopify import ShopifyClient, ShopifyError
@@ -63,6 +64,11 @@ def _float_or_none(value):
         return float(str(value).strip().lstrip("$"))
     except (TypeError, ValueError):
         return None
+
+
+def _positive_or_none(value):
+    number = _float_or_none(value)
+    return number if number and number > 0 else None
 
 
 def _blank_to_none(value):
@@ -141,7 +147,7 @@ def dashboard():
     orders = db.session.scalars(
         select(ProcessedOrder).order_by(*_newest_first()).limit(8)
     ).all()
-    tiles = {"product": [], "part": []}
+    tiles = {"product": [], "part": [], "supply": []}
     for i in sorted(items, key=lambda i: i.name.lower()):
         if i.archived or i.kind not in tiles:
             continue
@@ -151,7 +157,8 @@ def dashboard():
         tiles[i.kind].append({
             "item": i, "n": n, "from_parts": from_parts, "status": status,
             "brand_id": i.brand_id or "none", "shared": i.stock_source_id is not None or bool(i.sharers),
-            "search": " ".join(filter(None, [i.name, i.sku, i.brand.name if i.brand else "", i.location])).lower(),
+            "search": " ".join(filter(None, [i.name, i.sku, i.brand.name if i.brand else "", i.location,
+                                             i.dimensions_text])).lower(),
         })
     tile_brands = sorted({i.brand for i in items if i.brand}, key=lambda b: b.name.lower())
     return render_template(
@@ -187,7 +194,7 @@ def items():
         stmt = stmt.where(Item.archived.is_(False), ~Item.tracked_clause())
     else:
         stmt = stmt.where(Item.tracked_clause())
-    if kind in ("product", "part"):
+    if kind in ("product", "part", "supply"):
         stmt = stmt.where(Item.kind == kind)
     if brand_id == "none":
         stmt = stmt.where(Item.brand_id.is_(None))
@@ -206,8 +213,12 @@ def items():
 
 
 def _fill_item(item, form):
-    item.kind = "part" if form.get("kind") == "part" else "product"
+    item.kind = form.get("kind") if form.get("kind") in ("part", "supply") else "product"
     item.name = form.get("name", "").strip()
+    if item.kind == "supply":
+        item.box_length, item.box_width, item.box_height = (
+            _positive_or_none(form.get(f)) for f in ("box_length", "box_width", "box_height")
+        )
     item.sku = _blank_to_none(form.get("sku"))
     item.brand_id = _int(form.get("brand_id"), None) or None
     item.reorder_point = max(0, _int(form.get("reorder_point")))
@@ -262,7 +273,8 @@ def _form_context(item):
     return {
         "item": item,
         "brands": db.session.scalars(select(Brand).order_by(Brand.name)).all(),
-        "part_choices": others,
+        # Shipping supplies come off with shipping labels, so they're not parts.
+        "part_choices": [i for i in others if not i.is_supply],
         "link_choices": others,
         "shared_with": [i for i in item.stock_group if i.id != item.id] if item.id else [],
     }
@@ -415,12 +427,18 @@ def item_detail(item_id):
         candidates = [
             i
             for i in db.session.scalars(
-                select(Item).where(Item.archived.is_(False)).order_by(Item.kind, Item.name)
+                select(Item).where(Item.archived.is_(False), Item.kind != "supply").order_by(Item.kind, Item.name)
             )
             if i.id not in taken
         ]
         lines = [l for gid in group_ids for l in _lines_since(365, item_id=gid)]
         option_totals = _option_totals(lines)
+    shipped = []
+    if item.is_supply:
+        shipped = db.session.scalars(
+            select(ShippedPackage).where(ShippedPackage.item_id.in_(group_ids))
+            .order_by(ShippedPackage.id.desc()).limit(50)
+        ).all()
     return render_template(
         "item_detail.html",
         item=item,
@@ -429,6 +447,7 @@ def item_detail(item_id):
         used_in_sets=used_in_sets,
         candidates=candidates,
         option_totals=option_totals,
+        shipped=shipped,
     )
 
 
@@ -672,8 +691,45 @@ def orders():
             or any(q in (l.title or "").lower() or any(q in v.lower() for _, v in l.properties) for l in o.lines)
         ]
     totals = _option_totals(_lines_since(days))
+    by_order = {}
+    ids = [o.shopify_order_id for o in recent]
+    for p in db.session.scalars(
+        select(ShippedPackage).where(ShippedPackage.shopify_order_id.in_(ids or [""])).order_by(ShippedPackage.id)
+    ):
+        by_order.setdefault(p.shopify_order_id, []).append(p)
+    unmatched = db.session.scalars(
+        select(ShippedPackage).where(ShippedPackage.status == "unmatched").order_by(ShippedPackage.id.desc())
+    ).all()
+    supplies = db.session.scalars(
+        select(Item).where(Item.kind == "supply", Item.archived.is_(False)).order_by(Item.name)
+    ).all() if unmatched else []
     return render_template("orders.html", orders=recent, totals=totals, days=days, q=q,
-                           show=show, open_info=open_info)
+                           show=show, open_info=open_info, packages_by_order=by_order,
+                           unmatched=unmatched, supplies=supplies)
+
+
+def _back_to_orders():
+    nxt = request.form.get("next") or ""
+    return redirect(nxt if nxt.startswith("/") and not nxt.startswith("//") else url_for("views.orders"))
+
+
+@bp.post("/packages/rematch")
+def packages_rematch():
+    taken, left = inventory.rematch_packages()
+    flash(f"{taken} package(s) matched and their box taken off."
+          + (f" {left} still don't match a shipping supply size." if left else ""), "ok" if taken or not left else "error")
+    return _back_to_orders()
+
+
+@bp.post("/packages/<int:package_id>/assign")
+def package_assign(package_id):
+    package = db.get_or_404(ShippedPackage, package_id)
+    supply = db.session.get(Item, _int(request.form.get("supply_id"), 0))
+    if supply and inventory.assign_package(package, supply):
+        flash(f"{package.order_name}: took 1 {supply.name} off.", "ok")
+    else:
+        flash("Choose a shipping supply for that package.", "error")
+    return _back_to_orders()
 
 
 @bp.post("/orders/lines/<int:line_id>/recheck")
@@ -800,7 +856,7 @@ def _option_set_form(item, option_set):
     parts = [
         i
         for i in db.session.scalars(
-            select(Item).where(Item.archived.is_(False)).order_by(Item.kind, Item.name)
+            select(Item).where(Item.archived.is_(False), Item.kind != "supply").order_by(Item.kind, Item.name)
         )
         if i.id not in {g.id for g in item.stock_group}
     ]
@@ -1088,7 +1144,9 @@ def shopify_register_webhooks():
         client = ShopifyClient.from_config()
         client.register_webhook("ORDERS_CREATE", f"{base}/webhooks/shopify/orders-create")
         client.register_webhook("ORDERS_CANCELLED", f"{base}/webhooks/shopify/orders-cancelled")
-        flash("Webhooks registered. New orders will update stock automatically.", "ok")
+        client.register_webhook("FULFILLMENTS_CREATE", f"{base}/webhooks/shopify/fulfillments")
+        client.register_webhook("FULFILLMENTS_UPDATE", f"{base}/webhooks/shopify/fulfillments")
+        flash("Webhooks registered. New orders and shipments will update stock automatically.", "ok")
     except ShopifyError as e:
         flash(str(e), "error")
     return redirect(url_for("views.shopify"))
@@ -1108,7 +1166,8 @@ def shopify_sync_orders():
         since = max(started, overlap.strftime("%Y-%m-%dT%H:%M:%SZ"))
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     try:
-        orders = ShopifyClient.from_config().orders_since(since)
+        client = ShopifyClient.from_config()
+        orders = client.orders_since(since)
     except ShopifyError as e:
         flash(str(e), "error")
         return redirect(back)
@@ -1125,6 +1184,13 @@ def shopify_sync_orders():
         flash(f"Orders synced: {new} new order(s) recorded and their parts taken off the counts.", "ok")
     else:
         flash(f"Orders synced: everything was already up to date ({len(orders)} recent order(s) checked).", "ok")
+    # Boxes used by shipped orders (read from their Shopify shipping labels).
+    try:
+        shipped = packages.describe(packages.sync_recent(client))
+        if shipped:
+            flash(f"Shipping: {shipped}.", "ok")
+    except ShopifyError as e:
+        flash(f"Couldn't read shipping labels: {e}", "error")
     return redirect(back)
 
 

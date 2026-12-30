@@ -26,6 +26,7 @@
       <option value="">Products and parts</option>
       <option value="product">Products only</option>
       <option value="part">Parts only</option>
+      <option value="supply">Shipping supplies only</option>
     </select></div>
   <div><label for="tf-status">Stock</label>
     <select id="tf-status">
@@ -36,7 +37,7 @@
   <div class="small muted" id="tf-count" style="align-self:center"></div>
 </div>
 
-{% for kind, title in [('product', 'Products'), ('part', 'Parts')] %}
+{% for kind, title in [('product', 'Products'), ('part', 'Parts'), ('supply', 'Shipping supplies')] %}
 <section class="panel tile-section" data-kind="{{ kind }}">
   <div class="head"><h2>{{ title }} <span class="small muted tile-count"></span></h2></div>
   <div class="tiles">
@@ -44,7 +45,7 @@
     <a class="tile {{ t.status }}" href="{{ url_for('views.item_detail', item_id=i.id) }}"
        data-search="{{ t.search }}" data-brand="{{ t.brand_id }}" data-status="{{ t.status }}">
       <span class="name">{{ i.name }}</span>
-      <span class="meta">{{ i.brand.name if i.brand else '' }}{% if i.location %}{{ ' · ' if i.brand }}Bin {{ i.location }}{% endif %}</span>
+      <span class="meta">{{ i.brand.name if i.brand else '' }}{% if i.location %}{{ ' · ' if i.brand }}Bin {{ i.location }}{% endif %}{% if i.is_supply %}{{ i.dimensions_text or 'no size set' }}{% endif %}</span>
       <span class="n">{{ t.n }}<small>{{ ' can make' if t.from_parts else ' on hand' }}{% if t.shared %} · shared{% endif %}</small></span>
     </a>
     {% else %}

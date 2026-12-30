@@ -25,6 +25,29 @@
   <div><button>Show</button></div>
 </form>
 
+{% if unmatched %}
+<section class="panel" id="unmatched">
+  <div class="head"><h2>Packages to sort out <span class="small muted">({{ unmatched|length }})</span></h2>
+    <form class="inline" method="post" action="{{ url_for('views.packages_rematch') }}"><input type="hidden" name="next" value="{{ request.full_path.rstrip('?') }}"><button title="Try these again against the sizes on your shipping supplies">Match again</button></form></div>
+  <p class="small muted">These shipped with a Shopify label whose size doesn't match exactly one shipping supply, so no box was taken off yet. Add or fix the size on the right supply and press Match again, or pick the box used.</p>
+  <div class="table-wrap"><table>
+    <tr><th>Order</th><th>Label size</th><th>Why</th><th>Box used</th></tr>
+    {% for p in unmatched %}
+    <tr>
+      <td><b>{{ p.order_name }}</b><div class="small muted">{{ p.label_at|when }}</div></td>
+      <td class="small">{{ p.size or 'unknown' }}</td>
+      <td class="small muted">{{ p.note }}</td>
+      <td><form class="row" method="post" action="{{ url_for('views.package_assign', package_id=p.id) }}">
+        <input type="hidden" name="next" value="{{ request.full_path.rstrip('?') }}">
+        <select name="supply_id" aria-label="Box used for {{ p.order_name }}"><option value="">Choose…</option>
+          {% for s in supplies %}<option value="{{ s.id }}">{{ s.name }}{% if s.dimensions %} ({{ s.dimensions_text }}){% endif %}</option>{% endfor %}
+        </select><button class="small">Take 1 off</button></form></td>
+    </tr>
+    {% endfor %}
+  </table></div>
+</section>
+{% endif %}
+
 <section class="panel">
   <h2>{{ 'Open orders' if show == 'open' else 'Orders' }}{% if show == 'open' %} <span class="small muted">({{ orders|length }})</span>{% endif %}</h2>
   {% if show == 'open' %}<p class="small muted">Orders not yet fulfilled in Shopify, of any age (the period doesn't apply). Pickups marked Ready for pickup are included and labelled.</p>{% endif %}
@@ -44,6 +67,13 @@
           {% if l.properties %}<div class="small muted">{% for n, v in l.properties %}{{ n }}: <span style="color:var(--ink)">{{ v }}</span>{{ ' · ' if not loop.last }}{% endfor %}</div>{% endif %}
         </div>
         {% else %}<span class="small muted">Line details not recorded (order received before this feature).</span>
+        {% endfor %}
+        {% for p in packages_by_order.get(o.shopify_order_id, []) %}
+        <div class="small" style="margin-top:4px">📦
+          {% if p.status == 'taken' %}Shipped in <a href="{{ url_for('views.item_detail', item_id=p.item_id) }}">{{ p.item.name }}</a> <span class="muted">({{ p.size }})</span>
+          {% elif p.status == 'unmatched' %}<span class="pill neg">box not matched</span> <span class="muted">{{ p.size }}</span> <a href="#unmatched">sort out</a>
+          {% else %}<span class="muted">Label voided ({{ p.size }})</span>{% endif %}
+        </div>
         {% endfor %}
       </td>
       <td><span class="pill {{ 'on' if o.status == 'applied' }}">{{ o.status }}</span>

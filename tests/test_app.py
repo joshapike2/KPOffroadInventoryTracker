@@ -1224,7 +1224,7 @@ def test_shopify_client_is_read_only(app, client, monkeypatch, shopify_calls):
     # Signing up for order notifications still works.
     app.config["APP_URL"] = "https://inventory.example.com"
     client.post("/shopify/webhooks")
-    assert len(sent) == 2 and all("webhookSubscriptionCreate" in q for q in sent)
+    assert len(sent) == 4 and all("webhookSubscriptionCreate" in q for q in sent)
     assert b"read-only" in client.get("/shopify").data
 
 
@@ -1381,6 +1381,9 @@ class FakeShopify:
         o = order(77, (1, None, 2), (3, None, 1))
         o["line_items"][0]["properties"] = [{"key": "Finish", "value": "Black"}]
         return [o]
+
+    def shipping_labels(self, since):
+        return []
 
 
 def test_shopify_import_and_sync(app, client, monkeypatch):
@@ -1609,3 +1612,193 @@ def test_dashboard_tiles(app, client):
     assert 'class="tile low"' in parts and 'class="tile out"' in parts  # bolt low, nut below zero
     assert "2<small> can make" in products  # service kit from 2 bolts
     assert '<option value="KPOffroad">' not in page and f'<option value="{ours.id}">KPOffroad</option>' in page
+
+
+# ---- shipping supplies --------------------------------------------------------
+
+
+def _label_details(tracking, size, items=("1 × Kit",)):
+    """A 'purchased a shipping label' timeline entry's details, as Shopify sends them."""
+    text = lambda s: {"type": "text", "content": s, "options": {}}
+    pair = lambda k, v: {"type": "key_value_pair", "key": [text(k)], "value": [v], "options": {}}
+    return json.dumps({"root_component": {"type": "root_component", "content": [{"type": "key_value_list", "content": [
+        pair("Carrier", text("USPS Priority Mail")),
+        pair("Tracking number", text(tracking)),
+        pair("Items in shipment", {"type": "list", "content": [
+            {"type": "list_item", "content": [text(i)], "options": {}} for i in items], "options": {}}),
+        pair("Weight and size", text(size)),
+    ], "options": {}}]}})
+
+
+def _shipped(oid, name, *labels, active=None, at="2027-01-05T10:00:00Z"):
+    from app.shopify import parse_label_details
+    found = [dict(parse_label_details(_label_details(t, s)), label_at=at) for t, s in labels]
+    return {"id": str(oid), "name": name, "labels": found,
+            "active_tracking": [t for t, _ in labels] if active is None else active}
+
+
+def test_parse_label_details():
+    from app.shopify import parse_label_details
+    got = parse_label_details(_label_details("9205590", "8.75 × 5.5 × 1.75 in • 4.85 lb", ["1 × Kit", "1 × Sticker"]))
+    assert got["tracking"] == "9205590" and got["dims"] == (8.75, 5.5, 1.75)
+    assert got["size"] == "8.75 × 5.5 × 1.75 in • 4.85 lb" and got["carrier"] == "USPS Priority Mail"
+    assert "1 × Sticker" in got["items"]
+    assert parse_label_details(_label_details("1Z", "30 × 20 × 10 cm • 2 kg"))["dims"] == pytest.approx((11.811, 7.874, 3.937), abs=0.001)
+    assert parse_label_details("not json")["dims"] is None and parse_label_details(None)["tracking"] == ""
+
+
+def test_shipping_supply_form_and_pages(app, client):
+    r = client.post("/items/new", data={"kind": "supply", "name": "Small Box", "on_hand": "50",
+                                        "box_length": "8.75", "box_width": "5.5", "box_height": "1.75"})
+    box = db.session.scalar(db.select(Item).where(Item.name == "Small Box"))
+    assert r.status_code == 302 and box.kind == "supply" and box.dimensions == (8.75, 5.5, 1.75)
+    assert box.fits_size((1.75, 8.75, 5.5)) and not box.fits_size((9.5, 6.5, 2.25))
+    client.post("/items/new", data={"kind": "supply", "name": "Packing Paper", "on_hand": "3"})
+    paper = db.session.scalar(db.select(Item).where(Item.name == "Packing Paper"))
+    assert paper.dimensions is None and paper.dimensions_text == ""
+    page = client.get(f"/items/{box.id}").data.decode()
+    assert "Shipping supply · 8.75 × 5.5 × 1.75 in" in page and "Shipped in this" in page
+    assert "no size set" in client.get(f"/items/{paper.id}").data.decode()
+    assert "Small Box" in client.get("/items?kind=supply").data.decode()
+    dash = client.get("/").data.decode()
+    supplies = dash.split('data-kind="supply"')[1].split("</section>")[0]
+    assert f'/items/{box.id}"' in supplies and "8.75 × 5.5 × 1.75 in" in supplies
+    # Supplies aren't offered as parts.
+    kit = make("Kit", 0)
+    make("Bolt", 4, kind="part")
+    form = client.get(f"/items/{kit.id}/edit").data.decode()
+    bom_choices = form.split('id="bom-template"')[1]
+    assert "Bolt" in bom_choices and "Small Box" not in bom_choices
+    options_page = client.get(f"/items/{kit.id}/sub-variations/new").data.decode()
+    assert "Bolt" in options_page and "Small Box" not in options_page
+    assert "Small Box" not in client.get(f"/items/{kit.id}").data.decode()  # not offered to add as a part
+
+
+def test_supplies_not_taken_when_order_sells(app):
+    box = make("Small Box", 10, kind="supply")
+    bolt = make("Bolt", 10, kind="part")
+    kit = make("Kit", 0, made_to_order=True)
+    kit.components = [BomLine(component=bolt, quantity=2), BomLine(component=box, quantity=1)]
+    db.session.commit()
+    kit.shopify_variant_id = "901"
+    db.session.commit()
+    apply_order(order(9001, ("901", None, 1)))
+    assert (bolt.on_hand, box.on_hand) == (8, 10)
+
+
+def test_shipping_labels_take_matching_box(app):
+    from app.inventory import assign_package, record_packages, rematch_packages
+    from app.models import ShippedPackage
+
+    small = make("Small Box", 10, kind="supply", box_length=8.75, box_width=5.5, box_height=1.75)
+    medium = make("Medium Box", 10, kind="supply", box_length=9.5, box_width=6.5, box_height=2.25)
+    flat = make("Flat Box", 10, kind="supply")  # size not entered yet
+    started = "2027-01-01T00:00:00Z"
+    counts = record_packages([
+        _shipped(1, "#1", ("T1", "8.75 × 5.5 × 1.75 in • 4 lb")),
+        _shipped(2, "#2", ("T2", "6.5 × 9.5 × 2.25 in • 8 lb"), ("T3", "8.75 × 5.5 × 1.75 in • 1 lb")),  # 2 boxes
+        _shipped(3, "#3", ("T4", "12 × 9.5 × 1 in • 2 lb")),  # no supply this size
+        _shipped(4, "#4", ("T5", "8.75 × 5.5 × 1.75 in • 4 lb"), at="2026-12-20T10:00:00Z"),  # before start
+        _shipped(5, "#5", ("T6", "8.75 × 5.5 × 1.75 in • 4 lb"), active=[]),  # not on a shipment yet
+    ], started)
+    assert counts == {"taken": 3, "unmatched": 1, "returned": 0}
+    assert (small.on_hand, medium.on_hand, flat.on_hand) == (8, 9, 10)
+    move = db.session.scalar(db.select(Movement).where(Movement.reason == "shipped", Movement.reference == "#1"))
+    assert move.delta == -1 and move.order_id == "1" and "T1" in move.note
+    # Reading the same labels again changes nothing.
+    assert record_packages([_shipped(1, "#1", ("T1", "8.75 × 5.5 × 1.75 in • 4 lb"))], started)["taken"] == 0
+    assert small.on_hand == 8
+    # The label shows up on its shipment later: taken then.
+    assert record_packages([_shipped(5, "#5", ("T6", "8.75 × 5.5 × 1.75 in • 4 lb"))], started)["taken"] == 1
+    assert small.on_hand == 7
+    # Voided label: the box goes back.
+    assert record_packages([_shipped(1, "#1", ("T1", "8.75 × 5.5 × 1.75 in"), active=[])], started)["returned"] == 1
+    assert small.on_hand == 8
+    # Add the size to the supply, then match again.
+    flat.box_length, flat.box_width, flat.box_height = 12, 9.5, 1
+    db.session.commit()
+    assert rematch_packages() == (1, 0) and flat.on_hand == 9
+    # Two supplies the same size: flagged, then chosen by hand.
+    make("Other Medium", 5, kind="supply", box_length=9.5, box_width=6.5, box_height=2.25)
+    record_packages([_shipped(6, "#6", ("T7", "9.5 × 6.5 × 2.25 in"))], started)
+    pkg = db.session.scalar(db.select(ShippedPackage).where(ShippedPackage.tracking_number == "T7"))
+    assert pkg.status == "unmatched" and "Several shipping supplies" in pkg.note and "Other Medium" in pkg.note
+    assert assign_package(pkg, medium) and medium.on_hand == 8 and pkg.status == "taken"
+    assert not assign_package(pkg, medium) and medium.on_hand == 8  # only once
+
+
+def test_fulfillment_webhook_takes_box(app, client, monkeypatch):
+    from app import webhooks
+    from app.models import Setting
+
+    box = make("Small Box", 10, kind="supply", box_length=8.75, box_width=5.5, box_height=1.75)
+    Setting.put("packages_started_at", "2027-01-01T00:00:00Z")
+    db.session.commit()
+    asked = []
+
+    class Fake:
+        def order_shipping_labels(self, order_id):
+            asked.append(order_id)
+            return _shipped(order_id, "#1400", ("T1", "8.75 × 5.5 × 1.75 in • 4 lb"))
+
+    monkeypatch.setattr(webhooks.ShopifyClient, "from_config", classmethod(lambda cls: Fake()))
+    payload = {"id": 55, "order_id": 1400, "status": "success"}
+    assert signed_post(client, "/webhooks/shopify/fulfillments", payload).status_code == 200
+    assert signed_post(client, "/webhooks/shopify/fulfillments", payload).status_code == 200  # update: no 2nd box
+    assert asked == [1400, 1400] and box.on_hand == 9
+    assert client.post("/webhooks/shopify/fulfillments", json=payload).status_code == 401  # unsigned
+
+
+def test_sync_orders_reads_labels_and_orders_page_shows_packages(app, client, monkeypatch):
+    from app import views
+    from app.models import Setting
+
+    box = make("Small Box", 10, kind="supply", box_length=8.75, box_width=5.5, box_height=1.75)
+    shirt = make("Shirt", 5, shopify_variant_id="970")
+    apply_order({"id": 1400, "name": "#1400", "line_items": [{"variant_id": 970, "quantity": 1}]})
+    apply_order({"id": 1401, "name": "#1401", "line_items": [{"variant_id": 970, "quantity": 1}]})
+    Setting.put("packages_started_at", "2027-01-01T00:00:00Z")
+    db.session.commit()
+    seen = []
+
+    class Fake:
+        def orders_since(self, since):
+            return []
+
+        def shipping_labels(self, since):
+            seen.append(since)
+            return [_shipped(1400, "#1400", ("T1", "8.75 × 5.5 × 1.75 in • 4 lb")),
+                    _shipped(1401, "#1401", ("T2", "11 × 8.5 × 5.5 in • 7 lb"))]
+
+    monkeypatch.setattr(views.ShopifyClient, "from_config", classmethod(lambda cls: Fake()))
+    r = client.post("/shopify/sync-orders", data={"next": "/orders"}, follow_redirects=True)
+    page = r.data.decode()
+    assert seen == ["2027-01-01T00:00:00Z"] and box.on_hand == 9
+    assert "1 box(es) taken off for shipped packages" in page and "1 shipped package(s) didn&#39;t match" in page
+    assert "Shipped in" in page and "Small Box</a>" in page and "box not matched" in page
+    assert "Packages to sort out" in page and "11 × 8.5 × 5.5 in • 7 lb" in page
+    # Pick the box by hand from the Orders page.
+    import re
+    pkg_id = re.search(r"/packages/(\d+)/assign", page).group(1)
+    big = make("Big Box", 4, kind="supply")
+    client.post(f"/packages/{pkg_id}/assign", data={"supply_id": big.id, "next": "/orders"})
+    assert big.on_hand == 3
+    assert "Packages to sort out" not in client.get("/orders").data.decode()
+    # The next sync looks back a day before the last one, not before the start.
+    client.post("/shopify/sync-orders", data={"next": "/orders"})
+    assert len(seen) == 2 and seen[1] >= "2027-01-01T00:00:00Z" and box.on_hand == 9
+
+
+def test_register_webhooks_includes_shipments(app, client, monkeypatch):
+    from app import views
+
+    topics = []
+
+    class Fake:
+        def register_webhook(self, topic, url):
+            topics.append((topic, url.rsplit("/", 1)[-1]))
+
+    app.config["APP_URL"] = "https://inv.example.com"
+    monkeypatch.setattr(views.ShopifyClient, "from_config", classmethod(lambda cls: Fake()))
+    client.post("/shopify/webhooks")
+    assert ("FULFILLMENTS_CREATE", "fulfillments") in topics and ("FULFILLMENTS_UPDATE", "fulfillments") in topics

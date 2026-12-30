@@ -19,8 +19,13 @@ class Brand(db.Model):
     items = db.relationship("Item", back_populates="brand")
 
 
+KIND_LABELS = {"product": "Product", "part": "Part", "supply": "Shipping supply"}
+
+
 class Item(db.Model):
-    """A product you sell (kind='product') or a part/raw material (kind='part')."""
+    """A product you sell (kind='product'), a part/raw material (kind='part'), or a
+    shipping supply such as a box (kind='supply'). Boxes come off their count when
+    an order ships with a Shopify label of the same size, not when it sells."""
 
     id = db.Column(db.Integer, primary_key=True)
     kind = db.Column(db.String(10), nullable=False, default="product")
@@ -48,6 +53,10 @@ class Item(db.Model):
     # This variant's own options in Shopify, e.g. [["Add Dorman Hubs", "Yes - Add Hubs"]].
     # Sub-variations match these as well as Infinite Options on the order.
     variant_options = db.Column(db.JSON)
+    # Shipping supplies: outside size in inches, as entered when buying a label.
+    box_length = db.Column(db.Float)
+    box_width = db.Column(db.Float)
+    box_height = db.Column(db.Float)
 
     brand = db.relationship("Brand", back_populates="items")
     components = db.relationship(
@@ -70,6 +79,31 @@ class Item(db.Model):
     sharers = db.relationship(
         "Item", foreign_keys=[stock_source_id], back_populates="stock_source", order_by="Item.name"
     )
+
+    @property
+    def kind_label(self):
+        return KIND_LABELS.get(self.kind, self.kind)
+
+    @property
+    def is_supply(self):
+        return self.kind == "supply"
+
+    @property
+    def dimensions(self):
+        """(l, w, h) when all three are set, else None."""
+        dims = (self.box_length, self.box_width, self.box_height)
+        return dims if all(d for d in dims) else None
+
+    @property
+    def dimensions_text(self):
+        return size_text(self.dimensions) if self.dimensions else ""
+
+    def fits_size(self, dims, tolerance=0.06):
+        """Same box as a label of size `dims` (any order of the three sides)."""
+        mine = self.dimensions
+        if not mine or not dims:
+            return False
+        return all(abs(a - b) <= tolerance for a, b in zip(sorted(mine), sorted(dims)))
 
     @property
     def stock_root(self):
@@ -228,6 +262,38 @@ class ProcessedOrder(db.Model):
     lines = db.relationship(
         "OrderLine", back_populates="order", cascade="all, delete-orphan", order_by="OrderLine.id"
     )
+
+
+def size_text(dims):
+    return " × ".join(f"{d:g}" for d in dims) + " in"
+
+
+class ShippedPackage(db.Model):
+    """A package sent with a Shopify shipping label, and the shipping supply
+    (box) it used. One row per label, keyed by tracking number, so reading the
+    same label twice never takes two boxes."""
+
+    id = db.Column(db.Integer, primary_key=True)
+    tracking_number = db.Column(db.String(120), unique=True, nullable=False)
+    shopify_order_id = db.Column(db.String(40), index=True)
+    order_name = db.Column(db.String(40))
+    size = db.Column(db.String(120))  # as Shopify shows it, e.g. "8.75 × 5.5 × 1.75 in • 4.85 lb"
+    length = db.Column(db.Float)
+    width = db.Column(db.Float)
+    height = db.Column(db.Float)
+    item_id = db.Column(db.Integer, db.ForeignKey("item.id"), index=True)
+    # taken: box taken off the count · unmatched: no single supply has this
+    # size (nothing taken yet) · voided: the label was voided (any box went back)
+    status = db.Column(db.String(20), nullable=False, default="taken")
+    note = db.Column(db.String(255))
+    label_at = db.Column(db.DateTime)
+    processed_at = db.Column(db.DateTime, nullable=False, default=utcnow)
+
+    item = db.relationship("Item")
+
+    @property
+    def dims(self):
+        return (self.length, self.width, self.height) if self.length else None
 
 
 class OrderLine(db.Model):

@@ -3,6 +3,8 @@
 import base64
 import hashlib
 import hmac
+import json
+import re
 import time
 
 import requests
@@ -38,6 +40,59 @@ def normalize_shop(shop):
 def gid_number(gid):
     """'gid://shopify/ProductVariant/123' -> '123'."""
     return str(gid).rsplit("/", 1)[-1] if gid else None
+
+
+_SIZE = re.compile(r"(\d+(?:\.\d+)?)\s*[×xX]\s*(\d+(?:\.\d+)?)\s*[×xX]\s*(\d+(?:\.\d+)?)\s*(in|cm)\b")
+
+
+def _text_of(node):
+    """All the plain text inside a piece of a timeline entry's details."""
+    if isinstance(node, list):
+        return " ".join(t for t in (_text_of(n) for n in node) if t)
+    if isinstance(node, dict):
+        if node.get("type") == "text":
+            return str(node.get("content") or "")
+        return _text_of(node.get("content"))
+    return ""
+
+
+def _key_values(node, out):
+    if isinstance(node, list):
+        for n in node:
+            _key_values(n, out)
+    elif isinstance(node, dict):
+        if node.get("type") == "key_value_pair":
+            out[_text_of(node.get("key")).strip().lower()] = _text_of(node.get("value")).strip()
+        else:
+            for value in node.values():
+                _key_values(value, out)
+    return out
+
+
+def parse_label_details(additional_content):
+    """Read a 'purchased a shipping label' timeline entry's details.
+
+    Shopify doesn't offer the label's package through the API, but the order
+    timeline shows it, e.g. "Weight and size: 8.75 × 5.5 × 1.75 in • 4.85 lb".
+    Returns {"tracking", "size", "dims" (inches, or None), "carrier", "items"}.
+    """
+    try:
+        data = json.loads(additional_content) if isinstance(additional_content, str) else additional_content
+    except ValueError:
+        data = None
+    kv = _key_values(data, {}) if data else {}
+    size = kv.get("weight and size") or next((v for k, v in kv.items() if "size" in k), "")
+    dims = None
+    m = _SIZE.search(size)
+    if m:
+        dims = tuple(float(m.group(i)) / (2.54 if m.group(4) == "cm" else 1) for i in (1, 2, 3))
+    return {
+        "tracking": kv.get("tracking number", "").strip(),
+        "size": size,
+        "dims": dims,
+        "carrier": kv.get("carrier", ""),
+        "items": kv.get("items in shipment", ""),
+    }
 
 
 class ShopifyClient:
@@ -284,6 +339,64 @@ class ShopifyClient:
                 return out
             cursor = page["pageInfo"]["endCursor"]
 
+    # ---- shipping labels ----------------------------------------------------
+
+    _LABEL_FIELDS = """
+              id name
+              fulfillments(first: 20) { status trackingInfo { number } }
+              events(first: 60, sortKey: CREATED_AT, reverse: true) {
+                nodes { createdAt ... on BasicEvent { action additionalContent } }
+              }"""
+
+    def _labels_of(self, n):
+        active = {
+            (t.get("number") or "").strip()
+            for f in n.get("fulfillments") or []
+            if f.get("status") not in ("CANCELLED", "ERROR", "FAILURE")
+            for t in f.get("trackingInfo") or []
+        }
+        labels = []
+        for e in (n.get("events") or {}).get("nodes", []):
+            if e.get("action") != "shipping_label_created_success":
+                continue
+            details = parse_label_details(e.get("additionalContent"))
+            if details["tracking"]:
+                labels.append(dict(details, label_at=e["createdAt"]))
+        return {
+            "id": gid_number(n["id"]),
+            "name": n["name"],
+            "labels": labels,
+            "active_tracking": sorted(t for t in active if t),
+        }
+
+    def shipping_labels(self, since_iso):
+        """Shipping labels bought in Shopify on orders updated since `since_iso`:
+        [{"id", "name", "labels": [...parse_label_details + label_at], "active_tracking"}].
+        A label whose tracking number isn't in active_tracking was voided (or
+        isn't attached to a shipment yet)."""
+        query = """
+        query($cursor: String, $q: String) {
+          orders(first: 10, after: $cursor, query: $q, sortKey: UPDATED_AT) {
+            pageInfo { hasNextPage endCursor }
+            nodes { %s }
+          }
+        }""" % self._LABEL_FIELDS
+        cursor, out = None, []
+        while True:
+            page = self.graphql(query, {"cursor": cursor, "q": f"updated_at:>='{since_iso}'"})["orders"]
+            out += [self._labels_of(n) for n in page["nodes"]]
+            if not page["pageInfo"]["hasNextPage"]:
+                return out
+            cursor = page["pageInfo"]["endCursor"]
+
+    def order_shipping_labels(self, order_id):
+        """shipping_labels for one order (by numeric id), or None if not found."""
+        data = self.graphql(
+            "query($id: ID!) { order(id: $id) { %s } }" % self._LABEL_FIELDS,
+            {"id": f"gid://shopify/Order/{order_id}"},
+        )
+        return self._labels_of(data["order"]) if data.get("order") else None
+
     # ---- order notifications ------------------------------------------------
 
     def register_webhook(self, topic, url):
@@ -299,6 +412,8 @@ class ShopifyClient:
             }""",
             {"topic": topic, "sub": {"uri": url, "format": "JSON"}},
         )
-        errors = data["webhookSubscriptionCreate"]["userErrors"]
+        # Already registered for this address is fine (the button can be pressed again).
+        errors = [e for e in data["webhookSubscriptionCreate"]["userErrors"]
+                  if "already been taken" not in (e.get("message") or "")]
         if errors:
             raise ShopifyError("; ".join(e["message"] for e in errors))

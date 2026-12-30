@@ -6,7 +6,7 @@
   <div>
     <h1 style="margin-bottom:4px">{{ item.name }}</h1>
     <div class="small muted">
-      {{ item.kind|capitalize }}{% if item.sku %} · SKU {{ item.sku }}{% endif %}{% if item.brand %} · {{ item.brand.name }}{% endif %}{% if item.location %} · Bin {{ item.location }}{% endif %}
+      {{ item.kind_label }}{% if item.is_supply %} · {{ item.dimensions_text or 'no size set' }}{% endif %}{% if item.sku %} · SKU {{ item.sku }}{% endif %}{% if item.brand %} · {{ item.brand.name }}{% endif %}{% if item.location %} · Bin {{ item.location }}{% endif %}
       {% if item.is_made_to_order %}<span class="pill">made to order</span>{% endif %}
       {% if item.shopify_variant_id %}<span class="pill on">linked to Shopify</span>{% endif %}
       {% if item.archived %}<span class="pill">archived</span>{% elif not item.tracked %}<span class="pill low">drop-shipped, not tracked</span>{% endif %}
@@ -106,6 +106,23 @@
       {% for line in used_in %}<li><a href="{{ url_for('views.item_detail', item_id=line.product_id) }}">{{ line.product.name }}</a> <span class="muted">× {{ line.quantity }}{% if line.product.sharers %} · and {{ line.product.sharers|length }} linked: {{ line.product.sharers|map(attribute='name')|join(', ') }}{% endif %}</span></li>{% endfor %}
       {% for p in used_in_sets %}<li><a href="{{ url_for('views.item_detail', item_id=p.option_set.product_id) }}#options">{{ p.option_set.product.name }}</a> <span class="muted">· {{ p.option_set.label }} × {{ p.quantity }}{% if p.option_set.product.sharers %} · and {{ p.option_set.product.sharers|length }} linked: {{ p.option_set.product.sharers|map(attribute='name')|join(', ') }}{% endif %}</span></li>{% endfor %}
     </ul>
+    {% if item.is_supply %}<p class="small muted">Shipping supplies aren't taken when these sell; they come off when the order ships with a label of this size.</p>{% endif %}
+  </section>
+  {% endif %}
+
+  {% if item.is_supply %}
+  <section class="panel">
+    <h2>Shipped in this</h2>
+    {% if not item.dimensions %}<p class="small"><span class="pill low">no size set</span> <a href="{{ url_for('views.item_edit', item_id=item.id) }}">Add its size</a> so shipping labels can be matched to it.</p>{% endif %}
+    <p class="small muted">Packages sent with a Shopify shipping label of this size. Each one took one off the count.</p>
+    <div class="table-wrap"><table>
+      <tr><th>Order</th><th>Label</th><th>When</th></tr>
+      {% for p in shipped %}
+      <tr><td>{{ p.order_name }}</td><td class="small">{{ p.size }}{% if p.status == 'voided' %} <span class="pill">voided, put back</span>{% endif %}</td><td class="small muted">{{ p.label_at|when }}</td></tr>
+      {% else %}
+      <tr><td colspan="3" class="muted">None yet.</td></tr>
+      {% endfor %}
+    </table></div>
   </section>
   {% endif %}
 </div>

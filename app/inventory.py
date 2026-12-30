@@ -1,5 +1,7 @@
 """Stock-changing operations. Every change goes through change_stock so it is logged."""
 
+from datetime import datetime, timezone
+
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 
@@ -12,6 +14,7 @@ from .models import (
     OptionSetSwap,
     OrderLine,
     ProcessedOrder,
+    ShippedPackage,
     db,
 )
 
@@ -289,10 +292,17 @@ def sale_uses(item, qty, properties):
             uses += [(component, per_unit * qty, label) for component, per_unit in parts]
         if not labels and item.parts_list:
             labels = ["Parts list only"]
-        return uses, "; ".join(labels)
+        return _without_supplies(uses), "; ".join(labels)
     if item.is_made_to_order and item.parts_list:
-        return [(line.component, line.quantity * qty, "made to order") for line in item.parts_list], None
+        uses = [(line.component, line.quantity * qty, "made to order") for line in item.parts_list]
+        return _without_supplies(uses), None
     return [(item, qty, None)], None
+
+
+def _without_supplies(uses):
+    """Shipping supplies come off when the order ships (from its label), not
+    when it sells, even if one is left in a parts list."""
+    return [u for u in uses if not u[0].is_supply]
 
 
 def find_item(variant_id, sku):
@@ -378,6 +388,119 @@ def clean_properties(raw):
             continue
         out.append([name, str(value).strip()])
     return out
+
+
+# ---- shipping supplies ------------------------------------------------------
+
+
+def _parse_time(iso):
+    if not iso:
+        return None
+    return datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def supplies_of_size(dims):
+    if not dims:
+        return []
+    supplies = db.session.scalars(
+        select(Item).where(Item.kind == "supply", Item.archived.is_(False)).order_by(Item.name)
+    ).all()
+    return [s.stock_root for s in supplies if s.fits_size(dims)]
+
+
+def _take_box(package, supply):
+    change_stock(
+        supply, -1, "shipped",
+        order_id=package.shopify_order_id,
+        reference=package.order_name,
+        note=f"Shipping label {package.tracking_number} · {package.size}"[:255],
+    )
+    package.item = supply
+    package.status = "taken"
+    package.note = None
+
+
+def _match(package):
+    """Take the shipping supply this package's size matches, or flag it."""
+    if not package.dims:
+        package.status, package.note = "unmatched", "Couldn't read the package size from Shopify"
+        return False
+    found = list(dict.fromkeys(supplies_of_size(package.dims)))
+    if len(found) == 1:
+        _take_box(package, found[0])
+        return True
+    package.status = "unmatched"
+    package.note = (
+        "No shipping supply has this size" if not found
+        else "Several shipping supplies have this size: " + ", ".join(s.name for s in found)
+    )[:255]
+    return False
+
+
+def record_packages(orders, started_at):
+    """Take one shipping supply off for every new Shopify shipping label.
+
+    `orders` come from ShopifyClient.shipping_labels / order_shipping_labels.
+    Labels bought before `started_at` (when this began) are skipped: those
+    orders took their box when they sold. A label not yet on an active
+    shipment is left for next time; one recorded earlier whose shipment is now
+    cancelled (voided label) puts its box back. Safe to call repeatedly.
+    Returns {"taken": n, "unmatched": n, "returned": n}.
+    """
+    start = _parse_time(started_at)
+    counts = {"taken": 0, "unmatched": 0, "returned": 0}
+    for order in orders:
+        active = set(order.get("active_tracking") or [])
+        for label in order.get("labels") or []:
+            tracking = label["tracking"]
+            package = db.session.scalar(select(ShippedPackage).where(ShippedPackage.tracking_number == tracking))
+            if package is not None:
+                if package.status == "taken" and tracking not in active:
+                    change_stock(package.item, 1, "shipped", order_id=package.shopify_order_id,
+                                 reference=package.order_name,
+                                 note=f"Shipping label {tracking} voided: box put back")
+                    package.status, package.note = "voided", "Label voided, box put back"
+                    counts["returned"] += 1
+                elif package.status == "unmatched" and tracking not in active:
+                    package.status, package.note = "voided", "Label voided"
+                continue
+            label_at = _parse_time(label.get("label_at"))
+            if start and label_at and label_at < start:
+                continue
+            if tracking not in active:
+                continue
+            dims = label.get("dims")
+            package = ShippedPackage(
+                tracking_number=tracking[:120],
+                shopify_order_id=str(order["id"]),
+                order_name=order.get("name"),
+                size=(label.get("size") or "")[:120],
+                length=dims[0] if dims else None,
+                width=dims[1] if dims else None,
+                height=dims[2] if dims else None,
+                label_at=label_at,
+            )
+            db.session.add(package)
+            counts["taken" if _match(package) else "unmatched"] += 1
+    db.session.commit()
+    return counts
+
+
+def rematch_packages():
+    """Try unmatched packages again (e.g. after adding sizes to supplies)."""
+    pending = db.session.scalars(select(ShippedPackage).where(ShippedPackage.status == "unmatched")).all()
+    taken = sum(1 for p in pending if _match(p))
+    db.session.commit()
+    return taken, len(pending) - taken
+
+
+def assign_package(package, supply):
+    """Say which supply an unmatched package used, and take it off."""
+    if package.status != "unmatched" or not supply.is_supply:
+        return False
+    _take_box(package, supply.stock_root)
+    db.session.commit()
+    return True
 
 
 def cancel_order(order):

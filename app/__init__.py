@@ -52,6 +52,9 @@ def _upgrade_schema():
             conn.execute(text(f"ALTER TABLE {table} ALTER COLUMN option_value TYPE TEXT"))
         if "variant_options" not in item_cols:
             conn.execute(text("ALTER TABLE item ADD COLUMN variant_options JSON"))
+        for col in ("box_length", "box_width", "box_height"):
+            if col not in item_cols:
+                conn.execute(text(f"ALTER TABLE item ADD COLUMN {col} FLOAT"))
         if "bag" not in set_part_cols:
             conn.execute(text("ALTER TABLE option_set_part ADD COLUMN bag VARCHAR(80)"))
         if "is_default" not in set_cols:
